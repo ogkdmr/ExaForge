@@ -1,0 +1,33 @@
+#!/bin/bash
+#PBS -N swarm_egress
+#PBS -A ModCon
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=00:05:00
+#PBS -l filesystems=flare:home
+#PBS -l place=scatter
+#
+# Phase 0 spike: can an Aurora compute node reach the public APIs the
+# swarm needs, directly and via the ALCF proxy?  Usage:
+#   qsub -o local_runs/ scripts/spike_compute_egress.pbs
+echo "host: $(hostname)  cpus: $(nproc)  mem: $(free -g | awk '/Mem:/{print $2}') GB"
+
+URLS=(
+  "https://data.rcsb.org/rest/v1/core/entry/4HHB"
+  "https://rest.uniprot.org/uniprotkb/P69905.fasta"
+  "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/einfo.fcgi?retmode=json"
+  "https://www.ebi.ac.uk/ena/browser/api/fasta/AAC80435.1"
+  "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=4HHB&format=json"
+  "https://zenodo.org/api/records/821654"
+)
+probe() {
+  local label=$1; shift
+  for u in "${URLS[@]}"; do
+    printf '%-8s %s -> ' "$label" "$u"
+    curl -s -m 20 -o /dev/null -w '%{http_code} %{time_total}s\n' "$@" "$u" || echo "curl-fail"
+  done
+}
+echo "--- direct (no proxy)"
+( unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; probe direct )
+echo "--- via ALCF proxy"
+probe proxy -x http://proxy.alcf.anl.gov:3128

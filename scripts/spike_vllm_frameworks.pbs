@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/bash -l
 #PBS -N swarm_vllm_fw
 #PBS -A ModCon
 #PBS -q debug
@@ -36,7 +36,7 @@ export http_proxy=$HTTP_PROXY https_proxy=$HTTPS_PROXY no_proxy=localhost,127.0.
 # --- 1. stack record + preflight -------------------------------------------
 log "host=$(hostname) cpus=$(nproc) mem=$(free -g | awk '/Mem:/{print $2}')GB"
 log "/opt/aurora: $(ls /opt/aurora | tr '\n' ' ')"
-module load "$FRAMEWORKS_MODULE" || die "cannot load $FRAMEWORKS_MODULE"
+module load "$FRAMEWORKS_MODULE" || die "cannot load $FRAMEWORKS_MODULE (module output is in the PBS log)"
 module list 2>&1 | tee -a "$OUT/job.log" >/dev/null
 export ZE_FLAT_DEVICE_HIERARCHY=FLAT
 unset ONEAPI_DEVICE_SELECTOR

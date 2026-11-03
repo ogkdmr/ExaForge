@@ -22,3 +22,5 @@ notes/
 # ad-hoc run output
 asm_*.log
 asm_*.out
+swarm_*.o[0-9]*
+swarm_*.e[0-9]*

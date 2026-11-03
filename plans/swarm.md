@@ -39,6 +39,16 @@ New package `src/exaforge/swarm/`:
 
 Reuse, do not rewrite: `aegis_bridge.get_endpoint_pool` and the new `resolve_hf_token`, `EndpointPool` (add a background health re-probe loop; today `check_health` is only used by `exaforge status`), `CheckpointManager`, `config.py` discriminated-union pattern, `Monitor`, `lustre.atomic_write`.
 
+## Product goal: release this as a general swarm launcher
+**The user intends to release the swarm launcher and workflow-management tool publicly. Keep this in mind in every design decision.** The PDB-CDS miner is only an example proving it works. Other people must be able to bring a folder containing their code, prompts, templates and data and run a swarm job on our infrastructure, without editing ExaForge.
+
+Consequences:
+- The task abstraction is a first-class, documented public API, designed up front, not retrofitted.
+- **Task bundle** (working design): a self-contained folder with a manifest `task.yaml` (name, prompt template, input file and field mapping, output JSON Schema, allowed tools, harness and resource settings, external hosts it needs, optional entry point for custom Python) plus its own prompts, templates and data. Run with something like `exaforge swarm run --bundle ./my_task --items items.jsonl --placement separate`. A bundle never imports from or is special-cased in `src/exaforge/`.
+- Write `docs/writing-a-task.md` (how to integrate a new task, with the PDB example as the worked walkthrough) alongside the first implementation, and keep it current.
+- Avoid facility lock-in where cheap: Aurora/Aegis specifics sit behind the `Placement` interface; assume stack drift (see Journal).
+- Existing workload-specific tasks in `src/exaforge/tasks/` (card extraction, QA generation) contradict this and are to become bundles under `examples/` (pending confirmation of scope).
+
 ## Design rule: machinery vs. examples
 Nothing in `src/exaforge/` (including `exaforge.swarm`) may reference a specific workload: no PDB, CDS, or UniProt names, prompts, schemas, ID formats or API hosts. Workloads live under `examples/<name>/` as config + prompt template + JSON Schema (+ optional custom `SwarmTask` code), selected by YAML. The PDB-CDS miner is `examples/pdb_cds_miner/`. Its prompt template is *not* vendored here (it belongs to a private, unpublished repo); the example's config points at a local clone via an env var or path.
 
@@ -118,3 +128,7 @@ Newest last. Each entry: date, what was done, what was learned, what is next. Re
 ### 2026-11-03 (later): PDB-CDS miner is an example, not machinery
 - Decision (user): the CDS miner is extrinsic to the swarm. Restructured the plan: generic `SwarmTask`/`TemplateSwarmTask` in `exaforge.swarm`; PDB specifics only under `examples/pdb_cds_miner/` (config, output JSON Schema, README). Prompt template not vendored (private upstream repo); referenced by path/env var. Added the "machinery vs. examples" design rule above.
 - Commits so far are atomic (reader fix, journal-task removal, HF-token handling, gitignore); author `ogkdmr <ogokdemir@uchicago.edu>`, no co-author trailers (user preference).
+
+### 2026-11-03 (later): release goal, miner vendored
+- **Release goal recorded** (see "Product goal" above): the swarm launcher is to be released; the CDS miner is an example; users bring a folder (code, prompts, templates, data) and run a swarm job. Task abstraction and docs are first-class.
+- Vendored the miner prompt, 261,031-ID list and 36-case register into `examples/pdb_cds_miner/` (from `braceal/pdb_cds_miner` @ `fc77bc4`).

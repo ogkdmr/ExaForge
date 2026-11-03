@@ -13,9 +13,10 @@ all with Lustre-filesystem-aware I/O and built-in checkpointing.
   consume the resulting endpoints, or point at an existing endpoints file.
 - **Async HTTP client** — high-throughput `httpx`-based client with
   configurable concurrency, retries, and load balancing across endpoints.
-- **Pluggable tasks** — registry-based task system. Ships with generic
-  text generation and scientific-paper card extraction; add your own by
-  implementing a small interface.
+- **Pluggable tasks** — ships with a generic text-generation task; bring
+  your own workload as a folder (code, prompts, data) loaded by the
+  `custom` task type. See [docs/writing-a-task.md](docs/writing-a-task.md)
+  and the worked examples under `examples/`.
 - **Lustre-aware I/O** — buffered JSONL writes, bulk reads, stripe tuning
   helpers, and atomic checkpointing designed for overwhelmed networked
   filesystems.
@@ -141,16 +142,20 @@ task:
     top_p: 1.0
 ```
 
-**Card extraction** (`name: card_extraction`):
+**Custom task from a folder** (`name: custom`):
 
 ```yaml
 task:
-    name: card_extraction
-    mode: model_card          # model_card | agent_card | data_card
-    system_prompt: "You are a helpful assistant..."
+    name: custom
+    class_path: task:MyTask      # <module file>:<BaseTask subclass>
+    search_path: my_task         # folder containing the module
+    params: {mode: model_card}   # passed to your task untouched
     temperature: 0.3
     max_tokens: 4000
 ```
+
+See [docs/writing-a-task.md](docs/writing-a-task.md); runnable examples live in
+`examples/card_extraction/` and `examples/qa_generation/`.
 
 ### Reader section
 
@@ -280,8 +285,8 @@ this schema directly — no extra config needed.
 ### Examples
 
 ```bash
-# Run card extraction
-exaforge run --config configs/paper_cards.yaml --verbose
+# Run the card-extraction example (from the repo root)
+exaforge run --config examples/card_extraction/configs/model_card_extract.yaml --verbose
 
 # Check endpoint health
 exaforge status --config configs/paper_cards.yaml
@@ -317,7 +322,7 @@ exaforge merge /lus/flare/projects/MyProject/output --output merged.jsonl
 | `writers/` | Buffered JSONL output with fsync |
 | `endpoints.py` | Load Aegis endpoints, health check, load balance |
 | `client.py` | Async HTTP client for OpenAI chat completions |
-| `tasks/` | Pluggable task definitions (generation, card extraction) |
+| `tasks/` | Task interface, the generic generation task, and the custom-task loader |
 | `checkpoint.py` | Atomic checkpoint persistence for resume |
 | `orchestrator.py` | Main async pipeline |
 | `monitor.py` | Rich progress, throughput, structured logging |
@@ -327,28 +332,7 @@ exaforge merge /lus/flare/projects/MyProject/output --output merged.jsonl
 
 ### Adding a custom task
 
-1. Create a new file in `src/exaforge/tasks/`, e.g. `my_task.py`
-2. Implement `BaseTask`:
-
-```python
-from exaforge.tasks.base import BaseTask
-from exaforge.readers.base import InputItem
-
-class MyTask(BaseTask):
-    def __init__(self, config):
-        self.config = config
-
-    def prepare_messages(self, item: InputItem) -> list[dict[str, str]]:
-        return [
-            {"role": "system", "content": "Your system prompt"},
-            {"role": "user", "content": item.text},
-        ]
-
-    def parse_response(self, raw: str) -> dict[str, Any]:
-        return {"result": raw}
-```
-
-3. Add a config class in `config.py` and register in `tasks/__init__.py`
+Bring a folder; do not edit ExaForge. See [docs/writing-a-task.md](docs/writing-a-task.md).
 
 ## Lustre filesystem considerations
 

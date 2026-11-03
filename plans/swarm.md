@@ -1,0 +1,120 @@
+# ExaForge Swarm: 10k-agent harness runs on Aurora
+
+> Status: approved 2026-11-03. Tracked in GitHub epic #13 (children #8-#12). The **Journal** at the bottom is the running engineering log; read it before starting work and append to it after.
+
+## Context
+ExaForge today is a one-shot batch client: Reader -> Task -> single chat-completion -> Writer, with Aegis launching vLLM endpoints. It has no tool calling, no multi-turn loop, no live health checking, and batches are barriers. The goal is to run thousands of real agent harnesses (OpenClaude first; Pi and Hermes later) against Aegis-served vLLM endpoints, with web search and custom tools. Agent-to-agent communication and skill sharing come later.
+
+**The swarm machinery is workload-agnostic.** The first *example* workload (not part of the machinery) is `braceal/pdb_cds_miner` (private; readable with the existing `gh` auth as `ogkdmr`; do not copy its prompt/data into this repo's issues). It holds a 13.7 KB prompt (`pdb_cds_mining_prompt.md`, parameterized by `{PDB_ID}`), `pdb_codes.json` (261,031 PDB IDs), and `case_register.json` (36 hard cases, usable as a tuning/eval set). The agent must find the real CDS for each protein entity using RCSB, UniProt, ENA, NCBI E-utilities, Europe PMC/PMC, Zenodo and DNASU, translate and align it with code, and emit a per-entity JSON with evidence tier and provenance chain. This is embarrassingly parallel, one agent per PDB entry.
+
+## Decisions already made
+- Harness for milestone 1: **OpenClaude**. Pi and Hermes each get a separate GitHub issue.
+- Placement: build **both** agents-on-separate-CPU-nodes and agents-co-located-on-vLLM-nodes.
+- Agent comms and skill sharing: **deferred**. Write a GitHub issue plus a design sketch (below). No Lustre-heavy design; DAOS is a candidate.
+- Name: keep **ExaForge** (swarm lives under it as `exaforge swarm ...`).
+
+## Recommendation: one repo, placement chosen at launch time
+Keep a single repository. About 80% of the code is shared: Aegis launch, `EndpointPool`, YAML config, checkpoint/resume, monitor, task registry, and the Lustre I/O helpers. Placement differs only in PBS topology and where the agent runner processes start. Two repos would duplicate that core and drift. Expose it as `swarm.placement: separate | colocated` in the YAML, with one `Placement` interface and two implementations. Split a package out later only if the swarm layer grows its own release cadence.
+
+## Architecture
+```
+ work queue (sharded JSONL of items)          egress gateway (per-host rate limit + cache)
+           |                                               ^
+  exaforge swarm run --config swarm.yaml                   |
+           |                                               |
+   Placement (separate|colocated) --> PBS job(s) --> N x AgentRunner per node
+                                                      |-- spawns harness subprocess (OpenClaude, headless)
+                                                      |-- env: OPENAI_BASE_URL -> assigned vLLM endpoint
+                                                      |-- workdir on node-local /tmp, results -> node-local, flushed in bulk
+```
+
+New package `src/exaforge/swarm/`:
+- `harness/base.py`: `HarnessAdapter` ABC: `build_command(task, endpoint, workdir)`, `parse_result(workdir/stdout)`, `healthcheck()`. `harness/openclaude.py` is the first implementation. Pi and Hermes slot in later with no orchestrator changes.
+- `runner.py`: per-node async supervisor that pulls task IDs, runs K harness subprocesses concurrently (K tuned by CPU/RAM), enforces per-task wall-clock and token budgets, kills and retries stragglers, and appends results to a node-local JSONL.
+- `placement/separate.py`: launches vLLM via the existing `aegis_bridge`, then submits a second PBS job (CPU-only or low-priority) running runners, passing the endpoints file.
+- `placement/colocated.py`: extends the Aegis PBS script so each vLLM node also starts runners that prefer their node's local endpoints (falling back to the pool).
+- `scheduler.py`: endpoint assignment with sticky routing (an agent keeps one endpoint for its whole conversation, which preserves vLLM prefix cache). Replaces blind round-robin for the swarm path.
+- `task.py`: generic `SwarmTask` interface: `render_prompt(item) -> str` and `validate_result(raw) -> result | error`. Built-in `TemplateSwarmTask` is configured entirely from YAML: a prompt-template file (placeholders filled from input record fields, e.g. `{id}`), an optional JSON Schema file for result validation (also passed to the harness via `--json-schema`), and the input field names. Custom tasks load by import path. Malformed output is quarantined, never dropped.
+- `gateway/`: an egress proxy service (see risks) so 10k agents do not hammer NCBI/RCSB/UniProt directly.
+
+Reuse, do not rewrite: `aegis_bridge.get_endpoint_pool` and the new `resolve_hf_token`, `EndpointPool` (add a background health re-probe loop; today `check_health` is only used by `exaforge status`), `CheckpointManager`, `config.py` discriminated-union pattern, `Monitor`, `lustre.atomic_write`.
+
+## Design rule: machinery vs. examples
+Nothing in `src/exaforge/` (including `exaforge.swarm`) may reference a specific workload: no PDB, CDS, or UniProt names, prompts, schemas, ID formats or API hosts. Workloads live under `examples/<name>/` as config + prompt template + JSON Schema (+ optional custom `SwarmTask` code), selected by YAML. The PDB-CDS miner is `examples/pdb_cds_miner/`. Its prompt template is *not* vendored here (it belongs to a private, unpublished repo); the example's config points at a local clone via an env var or path.
+
+## Phases
+0. **Spikes (1 node, hours):** confirm the OpenClaude headless invocation (`--print`, JSON/stream-json output, tool allowlist; third-party sources only, so verify with `openclaude --help`), confirm it can talk to a vLLM `/v1` endpoint with tool calling (gpt-oss tool-call parser flags in the Aegis vLLM args), confirm outbound access from compute nodes via the ALCF proxy (`proxy.alcf.anl.gov:3128`, per the ALCF docs), and run the prompt on 3 to 5 cases from `case_register.json`.
+1. **Single-node harness runner:** `HarnessAdapter` + OpenClaude + `AgentRunner`, 1 vLLM endpoint, 8 to 32 concurrent agents, PDB-CDS task and schema validation, scored by whatever eval set the task provides (for the PDB example, its case register).
+2. **Placement: separate** across 16 nodes, then 100+ nodes. Add the egress gateway with caching and per-host token buckets before scaling.
+3. **Placement: colocated**, same task, then A/B throughput and cost vs. separate.
+4. **Production run** (example workload: PDB-CDS) over ~261k PDB entries (the initial run; confirmed scale): dedupe by entity sequence/UniProt first (one construct often serves dozens of entries), shard the queue, checkpoint per shard, aggregate results with provenance into the publishable dataset.
+5. **Hardening:** endpoint death handling, harness hang/OOM supervision, resume, metrics.
+
+## Agent-to-agent and skill sharing (deferred; issue + sketch only)
+Constraint: thousands of agents must not hammer Lustre metadata. Sketch:
+- **Tiered storage:** node-local `/tmp` for scratch; DAOS (Aurora's object store) for shared skills and message mailboxes; Lustre only for final bulk outputs.
+- **Skills:** immutable, content-addressed skill bundles (hash-named objects) published once, read many; per-node read-through cache so a skill is fetched once per node, not once per agent.
+- **Messaging:** a small number of broker processes on service nodes (NATS or Redis), or DAOS KV-backed mailboxes, with agents addressing by role/topic rather than point-to-point at 10k scale. Aggregate and batch writes.
+- **Open questions:** consistency model for skill versions, trust/provenance for agent-authored skills, and DAOS API availability from the harness environment.
+
+## GitHub issues to file (after plan approval; needs your OK on target repo, assumed `ogkdmr/ExaForge`)
+1. Epic: ExaForge Swarm (10k-agent harness runs on Aurora), linking the issues below.
+2. Pi harness adapter.
+3. Hermes harness adapter.
+4. Agent-to-agent comms and skill sharing (DAOS-backed design, includes the sketch above).
+5. Egress gateway: rate-limiting and caching for external APIs (NCBI/RCSB/UniProt/Europe PMC).
+6. Colocated placement mode (if you want it tracked separately from the implementation work).
+Each issue gets a short problem statement, acceptance criteria, and links back to the epic.
+
+## Risks and open questions
+- **Rate limits are the real bottleneck.** NCBI E-utilities allows about 3 req/s (10 with an API key) per client. 10k agents behind one egress IP will be throttled or blocked, so the gateway, caching and request coalescing (dedupe identical lookups across agents) are mandatory, not optional.
+- **Compute-node internet** is only available through the ALCF proxy; verify throughput and any policy limits with ALCF before scale-out.
+- **Model capability:** gpt-oss-120b tool-calling reliability on a long, multi-step prompt is unproven; case_register.json is the eval. A stronger model may be needed for hard cases.
+- **Scale mismatch (PDB-CDS example):** you mentioned "a couple million proteins"; the repo has 261k PDB IDs. The prompt is PDB-keyed, so proteins without a PDB entry need a UniProt-keyed prompt variant (new work, not in this plan).
+- **Harness footprint:** OpenClaude is a Node process per agent; measure RAM/CPU per agent in Phase 0 to size K per node.
+- Per-agent web search tool choice (which search API, key management) is still open; a keyless search or a self-hosted one avoids another secret.
+
+## Verification
+- Unit tests for `HarnessAdapter`, `AgentRunner` (fake harness subprocess), placement config validation, and `TemplateSwarmTask` (template rendering and schema validation with a toy task); keep the existing 190 tests green (`PYTHONPATH=src ~/.conda/envs/exaforge-env/bin/python -m pytest -q`).
+- Phase 0/1 acceptance (machinery): the runner completes N toy-task items end to end against a real endpoint with schema-valid output and no orphaned processes. Example acceptance (PDB-CDS, not machinery): on the case-register cases the agent returns schema-valid JSON and the known-recoverable cases reach the documented tier.
+- Scale acceptance per phase: failure rate, p50/p95 task time, gateway hit rate and 429 rate, endpoint utilization, and cost per entry, recorded by the `Monitor`.
+
+## Journal
+Newest last. Each entry: date, what was done, what was learned, what is next. Record failed attempts and surprises, not just successes.
+
+### 2026-11-03: groundwork
+- Repo `ogkdmr/ExaForge` made **private** (it was public when the epic/issues were filed; issues #8-#13 contain no private-repo content).
+- Removed the journal-card extraction task (module, config class, registry entry, configs, `prompt.yaml`). Task registry now: generation, card_extraction, qa_generation.
+- `JsonlReader` now skips non-object JSON lines in both `_build_index` and `read_by_ids` (previously only guarded in the index, so the crash would have moved to batch load).
+- **HF token finding (Aegis, `AI-ModCon/BaseCAF_Aegis` main):** `hf_token` is `Optional[str] = None` in its config, so the YAML key can be omitted. `scheduler.submit_job` only tests truthiness and then runs `qsub -v HF_TOKEN`, which forwards the *submitting shell's* `$HF_TOKEN`; the YAML value is never used. So `aegis_bridge.resolve_hf_token` resolves `$HF_TOKEN` > `$HUGGING_FACE_HUB_TOKEN` > YAML, **exports it to `os.environ["HF_TOKEN"]`**, and returns `None` for placeholders so Aegis skips `-v`. Note `pyproject.toml` pins Aegis at commit `21d6f73`; this reading is of current `main` and the pinned commit should be re-checked before relying on it.
+- Tests: 193 passing (`PYTHONPATH=src ~/.conda/envs/exaforge-env/bin/python -m pytest -q`).
+- Next: Phase 0 spikes.
+
+### 2026-11-03: Phase 0, spike A (headless OpenClaude) done; spikes B/C staged
+- Environment: this is an Aurora UAN (`aurora-uan-0011`); `openclaude` 0.1.7 (npm `@gitlawb/openclaude`), Node 24 present. Login-node egress to RCSB works (HTTP 200). The shell exports `CLAUDE_CODE_USE_OPENAI=1`, `OPENAI_BASE_URL` (a local Argo proxy), `OPENAI_MODEL`: any subprocess spawned by the runner must override these explicitly.
+- **Verified headless invocation** (against a mock OpenAI server, `scratchpad/mock_openai.py`):
+  `echo "<prompt>" | env CLAUDE_CODE_USE_OPENAI=1 OPENAI_BASE_URL=http://<ep>/v1 OPENAI_API_KEY=x OPENAI_MODEL=<model> openclaude -p --bare --output-format json --no-session-persistence --permission-mode bypassPermissions --tools Bash`
+  Result: 2-turn tool loop (tool call -> tool result -> final text), exit 0, clean one-line JSON (`result`, `num_turns`, `usage`, `total_cost_usd`, `session_id`), ~3 s wall, **~238 MB peak RSS per agent** (so ~100 agents/node is ~24 GB; CPU and the egress gateway will bind before RAM).
+- Gotchas: `--tools <tools...>` is variadic and swallows a positional prompt (error "Input must be provided..."): **feed the prompt on stdin**. Requests are streaming (`stream: true`) and send OpenAI `tools`; the vLLM endpoint must support streaming tool calls. `--bare` skips CLAUDE.md/hooks/keychain, which is what we want for a swarm. Also available: `--json-schema` (structured output, candidate for the PDB-CDS result), `--max-budget-usd`, `--tools ""`.
+- Staged, **not yet submitted** (costs node-hours; awaiting approval):
+  - `scripts/spike_compute_egress.pbs`: 1 node, 5 min, debug queue; probes RCSB/UniProt/NCBI/ENA/EuropePMC/Zenodo directly and via `proxy.alcf.anl.gov:3128`.
+  - `configs/aegis_configs/swarm_spike_aegis.yaml`: 1 x gpt-oss-120b (TP=4) with `--enable-auto-tool-choice --tool-call-parser openai`. The parser flag must be verified against the pinned vLLM.
+- Still open in Phase 0: compute-node egress result; vLLM tool-calling with gpt-oss (streaming + parallel tool calls); web-search tool choice; 3-5 `case_register.json` cases end to end.
+
+### 2026-11-03 (later): token handling corrected, Aegis relocated, spikes submitted
+- **Correction to the earlier HF-token entry.** Reading the *local* Aegis checkout (`~/phd/Aegis`, fork of `AI-ModCon/BaseCAF_Aegis`): `config_to_yaml` serialises `config.hf_token` into the PBS script and the job's `.aegis_config.yaml` under `local_runs/` (secret on disk), and inside the job `config.hf_token or $HF_TOKEN` means a config value, even the `<TOKEN>` placeholder, **shadows** the env var. The CLI also passes `hf_token=None` to `submit_job` when the config has one, so `qsub -v HF_TOKEN` is skipped. Fix in `aegis_bridge.launch_aegis`: resolve the token first, set `aegis_cfg.hf_token = None` before `generate_pbs_script`, export `$HF_TOKEN`, and pass the token only to `submit_job` (forwards via `-v HF_TOKEN`). Test `TestLaunchTokenHandling` covers it. Placeholders in configs are now harmless for the ExaForge path but should be removed (omit the key) for direct `aegis submit` use. 194 tests pass.
+- **Aegis moved** from `~/Aegis` to `~/phd/Aegis`. The editable install in `exaforge-env` pointed at the old path (`import aegis` failed, so PBS jobs would fail at `aegis launch`). Repaired by rewriting `.../site-packages/__editable__.aegis-0.1.0.pth` to `/home/ogokdemir/phd/Aegis/src` (backup: `local_runs/aegis_editable.pth.bak`). Other configs under `configs/` still reference `/home/ogokdemir/Aegis/...` paths (conda pack, aegis_env) and need updating before reuse.
+- **PBS limit:** the debug queue enforces a per-user cap on jobs in `Q` state (`would exceed queue generic's per-user limit of jobs in 'Q' state`), so spikes must be submitted one at a time.
+- **Submitted:** egress probe job `9037231` (1 node, 5 min, debug). vLLM spike (`swarm_spike_aegis.yaml`, 1x gpt-oss-120b TP=4, tool calling on) queued behind it via a background waiter. The vLLM job runs `sleep infinity`: **`qdel` it when finished**.
+- **Capacity reasoning (to be replaced by measurements):** nodes fit 3 gpt-oss-120b instances (TP=4 over 12 tiles). 10k agents / (256 nodes x 3) is about 13 agents per instance, and agents are mostly idle waiting on tools/network, so concurrent requests per instance are far below agent count. "100 agents/node" earlier was only the harness-process RAM ceiling, not a vLLM throughput claim. The real constraints are prefill load (long prompt + growing context; rely on prefix caching and sticky routing) and decode tokens/s per instance. Spike B should measure tokens/s and concurrency at which per-step latency degrades.
+
+### 2026-11-03 (later still): spike C, compute-node egress
+- Job `9037231` (node `x4219c1s1b0n0`): **208 logical CPUs, 1134 GB RAM** per node.
+- **Via the ALCF proxy (`proxy.alcf.anl.gov:3128`) all six APIs returned HTTP 200** from a compute node: RCSB 0.12 s, NCBI E-utilities 0.12 s, UniProt 0.53 s, ENA 0.66 s, Europe PMC 0.69 s, Zenodo 0.41 s (single requests).
+- The "direct (no proxy)" block printed nothing: **script bug** (`env -u ... probe` cannot call a shell function). Fixed to a subshell; direct access is unverified, but the proxy is the supported path and the Aegis PBS template already exports the proxy variables. Agent-runner PBS jobs must export the same variables.
+- Implications: compute-node egress is viable. These were single requests; **proxy throughput and rate behaviour under thousands of concurrent agents is untested** and still motivates the egress gateway (#11). With 208 CPUs per node, CPU (not the 1.1 TB RAM) bounds harness count per node (Node processes are CPU-bursty).
+- Spike B job `9037246` still queued at time of writing.
+
+### 2026-11-03 (later): PDB-CDS miner is an example, not machinery
+- Decision (user): the CDS miner is extrinsic to the swarm. Restructured the plan: generic `SwarmTask`/`TemplateSwarmTask` in `exaforge.swarm`; PDB specifics only under `examples/pdb_cds_miner/` (config, output JSON Schema, README). Prompt template not vendored (private upstream repo); referenced by path/env var. Added the "machinery vs. examples" design rule above.
+- Commits so far are atomic (reader fix, journal-task removal, HF-token handling, gitignore); author `ogkdmr <ogokdemir@uchicago.edu>`, no co-author trailers (user preference).

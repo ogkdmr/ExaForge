@@ -1,0 +1,102 @@
+#!/bin/bash
+#PBS -N swarm_vllm_fw
+#PBS -A ModCon
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=00:50:00
+#PBS -l filesystems=flare:home
+#PBS -l place=scatter
+#PBS -j oe
+#
+# Phase 0 spike B (retry): serve gpt-oss-120b with the vLLM that ALCF ships in
+# the `frameworks` module (built for the current Aurora stack), then
+#   1. preflight (stack, torch, XPU count, vLLM version),
+#   2. wait for /health (FAILS FAST with a log tail, never sleeps to walltime),
+#   3. tool-call smoke test (streaming + non-streaming),
+#   4. headless OpenClaude tool loop against the endpoint,
+#   5. concurrency benchmark.
+# Usage (from the repo root):  qsub scripts/spike_vllm_frameworks.pbs
+# Override the stack with:     qsub -v FRAMEWORKS_MODULE=frameworks/2026.1.0 ...
+
+FRAMEWORKS_MODULE=${FRAMEWORKS_MODULE:-frameworks/2026.1.0}
+MODEL_DIR=${MODEL_DIR:-/flare/datasets/model-weights/hub/models--openai--gpt-oss-120b/snapshots/b5c939de8f754692c1647ca79fbf85e8c1e70f8a}
+MODEL_NAME=openai/gpt-oss-120b
+PORT=8000
+HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-1500}
+
+cd "${PBS_O_WORKDIR:-$PWD}"
+OUT=$PWD/local_runs/spike_b2_${PBS_JOBID%%.*}
+mkdir -p "$OUT"
+log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$OUT/job.log"; }
+die() { log "FATAL: $*"; tail -n 60 "$OUT/vllm.log" 2>/dev/null; exit 1; }
+
+export HTTP_PROXY=http://proxy.alcf.anl.gov:3128 HTTPS_PROXY=http://proxy.alcf.anl.gov:3128
+export http_proxy=$HTTP_PROXY https_proxy=$HTTPS_PROXY no_proxy=localhost,127.0.0.1
+
+# --- 1. stack record + preflight -------------------------------------------
+log "host=$(hostname) cpus=$(nproc) mem=$(free -g | awk '/Mem:/{print $2}')GB"
+log "/opt/aurora: $(ls /opt/aurora | tr '\n' ' ')"
+module load "$FRAMEWORKS_MODULE" || die "cannot load $FRAMEWORKS_MODULE"
+module list 2>&1 | tee -a "$OUT/job.log" >/dev/null
+export ZE_FLAT_DEVICE_HIERARCHY=FLAT
+unset ONEAPI_DEVICE_SELECTOR
+python - <<'EOF' 2>&1 | tee -a "$OUT/job.log"
+import sys, torch, vllm
+n = torch.xpu.device_count()
+print(f"python={sys.version.split()[0]} torch={torch.__version__} vllm={vllm.__version__} xpu_devices={n}")
+sys.exit(0 if n >= 4 else 3)
+EOF
+[ "${PIPESTATUS[0]}" = 0 ] || die "preflight failed (need torch + >=4 XPU tiles)"
+
+# --- 2. serve ---------------------------------------------------------------
+export ZE_AFFINITY_MASK="0,1,2,3"
+export CCL_PROCESS_LAUNCHER=None VLLM_WORKER_MULTIPROC_METHOD=spawn
+export FI_MR_CACHE_MONITOR=userfaultfd TOKENIZERS_PARALLELISM=false
+export HF_HUB_OFFLINE=1 HF_HOME=/tmp/hf_home TMPDIR=/tmp TIKTOKEN_CACHE_DIR=/tmp/tiktoken_cache
+export VLLM_HOST_IP=$(getent hosts $(hostname).hsn.cm.aurora.alcf.anl.gov | awk '{print $1}' | sort | head -n 1)
+mkdir -p /tmp/hf_home "$TIKTOKEN_CACHE_DIR"
+python -c "from openai_harmony import load_harmony_encoding, HarmonyEncodingName as H; load_harmony_encoding(H.HARMONY_GPT_OSS)" \
+  >>"$OUT/job.log" 2>&1 || log "warning: harmony prewarm failed"
+
+T0=$(date +%s)
+numactl --cpunodebind=0 --membind=0 vllm serve "$MODEL_DIR" \
+    --served-model-name "$MODEL_NAME" \
+    --dtype bfloat16 --tensor-parallel-size 4 --port $PORT --enforce-eager \
+    --distributed-executor-backend mp --trust-remote-code --max-model-len 131072 \
+    --enable-auto-tool-choice --tool-call-parser openai \
+    >"$OUT/vllm.log" 2>&1 &
+VLLM_PID=$!
+log "vllm pid=$VLLM_PID; waiting up to ${HEALTH_TIMEOUT}s for /health"
+while ! curl -sf -o /dev/null http://localhost:$PORT/health; do
+  kill -0 $VLLM_PID 2>/dev/null || die "vllm exited during startup"
+  [ $(( $(date +%s) - T0 )) -gt "$HEALTH_TIMEOUT" ] && die "no healthy endpoint after ${HEALTH_TIMEOUT}s"
+  sleep 10
+done
+log "vLLM healthy after $(( $(date +%s) - T0 ))s"
+
+# --- 3. tool-call smoke test ------------------------------------------------
+python scripts/vllm_probe.py smoke http://localhost:$PORT "$MODEL_NAME" 2>&1 | tee -a "$OUT/smoke.log"
+
+# --- 4. headless OpenClaude tool loop --------------------------------------
+export PATH=/home/ogokdemir/.nvm/versions/node/v24.14.1/bin:$PATH
+if command -v openclaude >/dev/null; then
+  mkdir -p /tmp/oc_work && cd /tmp/oc_work
+  echo "Run the shell command: echo swarm-ok. Then reply with exactly the command's output." | \
+    env -u ANTHROPIC_API_KEY CLAUDE_CODE_USE_OPENAI=1 OPENAI_BASE_URL=http://localhost:$PORT/v1 \
+        OPENAI_API_KEY=x OPENAI_MODEL="$MODEL_NAME" \
+        timeout 300 openclaude -p --bare --output-format json --no-session-persistence \
+        --permission-mode bypassPermissions --tools Bash >"$OUT/openclaude.json" 2>"$OUT/openclaude.err"
+  log "openclaude exit=$? result: $(head -c 600 "$OUT/openclaude.json")"
+  cd - >/dev/null
+else
+  log "openclaude not found on PATH; skipped"
+fi
+
+# --- 5. load benchmark ------------------------------------------------------
+python scripts/vllm_probe.py bench http://localhost:$PORT "$MODEL_NAME" \
+    --levels 1,8,32,64 --max-tokens 256 --prompt-tokens 3000 2>&1 | tee -a "$OUT/bench.log"
+
+log "done; shutting down vLLM"
+kill $VLLM_PID 2>/dev/null
+wait $VLLM_PID 2>/dev/null
+exit 0

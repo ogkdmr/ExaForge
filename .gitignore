@@ -18,3 +18,7 @@ local_runs/
 notes/
 .cursor
 .openclaude-profile.json
+
+# ad-hoc run output
+asm_*.log
+asm_*.out

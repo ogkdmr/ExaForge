@@ -163,10 +163,31 @@ class QAGenerationTaskConfig(BaseConfig):
     min_text_chars: int = 5000
 
 
+class CustomTaskConfig(BaseConfig):
+    """Config for a user-provided task loaded from a folder or module.
+
+    ``class_path`` is ``"module:ClassName"``.  ``search_path`` is the
+    folder containing the module (relative paths are resolved against the
+    working directory).  ``params`` is passed through untouched for the
+    task to interpret; the sampling fields below are used by the
+    orchestrator for every task.
+    """
+
+    name: Literal["custom"] = "custom"  # type: ignore[assignment]
+    class_path: str
+    search_path: Optional[Path] = None
+    params: dict = Field(default_factory=dict)
+    system_prompt: str = ""
+    temperature: float = 0.7
+    max_tokens: int = 2000
+    top_p: float = 1.0
+
+
 TaskConfigs = Union[
     GenerationTaskConfig,
     CardExtractionTaskConfig,
     QAGenerationTaskConfig,
+    CustomTaskConfig,
 ]
 
 

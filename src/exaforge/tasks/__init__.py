@@ -10,6 +10,7 @@ from typing import Union
 
 from exaforge.config import (
     CardExtractionTaskConfig,
+    CustomTaskConfig,
     GenerationTaskConfig,
     QAGenerationTaskConfig,
     TaskConfigs,
@@ -18,6 +19,7 @@ from exaforge.config import (
 from .base import BaseTask, ItemSkipped
 from .card_extraction import CardExtractionTask
 from .generation import GenerationTask
+from .loader import load_task_class
 from .qa_generation import QAGenerationTask
 
 __all__ = [
@@ -27,6 +29,7 @@ __all__ = [
     "ItemSkipped",
     "QAGenerationTask",
     "get_task",
+    "load_task_class",
 ]
 
 _STRATEGIES: dict[str, tuple[type, type[BaseTask]]] = {
@@ -42,6 +45,12 @@ def get_task(config: Union[TaskConfigs, dict]) -> BaseTask:
         name = config.get("name", "")
     else:
         name = config.name
+
+    if name == "custom":
+        cfg_c = (
+            CustomTaskConfig(**config) if isinstance(config, dict) else config
+        )
+        return load_task_class(cfg_c.class_path, cfg_c.search_path)(cfg_c)
 
     entry = _STRATEGIES.get(name)  # type: ignore[arg-type]
     if entry is None:

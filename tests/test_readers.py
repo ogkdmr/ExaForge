@@ -187,6 +187,19 @@ class TestJsonlReader:
         items = JsonlReader(cfg).read()
         assert len(items) == 1
 
+    def test_skips_non_object_records(self, tmp_dir: Path) -> None:
+        """Bare ints/strings/lists are valid JSON but not records."""
+        p = tmp_dir / "mixed.jsonl"
+        p.write_text(
+            '42\n"a string"\n[1, 2]\n'
+            + json.dumps({"id": "ok", "text": "valid"})
+            + "\n"
+        )
+        reader = JsonlReader(JsonlReaderConfig(input_dir=tmp_dir))
+        assert reader.scan() == ["ok"]
+        items = reader.read_by_ids(set(reader.scan()))
+        assert [i.id for i in items] == ["ok"]
+
     def test_metadata_has_original_record(
         self, sample_jsonl: Path
     ) -> None:

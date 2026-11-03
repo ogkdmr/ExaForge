@@ -84,6 +84,11 @@ class JsonlReader(BaseReader):
                     record = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(record, dict):
+                    logger.warning(
+                        "%s:%d is not a JSON object — skipping", p.name, line_no
+                    )
+                    continue
 
                 item_id = (
                     str(record[self.config.id_field])
@@ -136,6 +141,8 @@ class JsonlReader(BaseReader):
                 try:
                     record = json.loads(line)
                 except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict):
                     continue
 
                 text = str(record.get(self.config.text_field, ""))

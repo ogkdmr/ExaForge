@@ -1,19 +1,32 @@
 """Paper card-extraction task.
 
-Adapts the model-card, agent-card, and data-card extraction prompts
-from the paper-card-extraction repository into the ExaForge task
-interface.  Each mode produces a structured YAML-compatible card
+Example task for the ExaForge swarm tooling: adapts the model-card,
+agent-card, and data-card extraction prompts from the
+paper-card-extraction repository into the task interface.  Each mode produces a structured YAML-compatible card
 from a scientific paper's full text.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
-from exaforge.config import CardExtractionTaskConfig
+from pydantic import BaseModel
+
+from exaforge.config import CustomTaskConfig
 from exaforge.readers.base import InputItem
+from exaforge.tasks.base import BaseTask
 
-from .base import BaseTask
+_DEFAULT_SYSTEM_PROMPT = (
+    "You are a helpful assistant specialised in analysing "
+    "scientific texts for bioinformatics workflows."
+)
+
+
+class CardParams(BaseModel):
+    """Task-specific settings, taken from ``task.params`` in the YAML."""
+
+    mode: Literal["model_card", "agent_card", "data_card"] = "model_card"
+    system_prompt: str = _DEFAULT_SYSTEM_PROMPT
 
 _NEGATIVE_SENTINELS = {
     "model_card": "NO_MODEL_FOUND",
@@ -25,8 +38,13 @@ _NEGATIVE_SENTINELS = {
 class CardExtractionTask(BaseTask):
     """Extract model / agent / data cards from scientific papers."""
 
-    def __init__(self, config: CardExtractionTaskConfig) -> None:
-        self.config = config
+    def __init__(self, config: CustomTaskConfig) -> None:
+        self.config = CardParams(
+            **{
+                "system_prompt": config.system_prompt or _DEFAULT_SYSTEM_PROMPT,
+                **config.params,
+            }
+        )
 
     def prepare_messages(
         self, item: InputItem

@@ -10,7 +10,7 @@ import yaml
 from exaforge.config import (
     AegisConfig,
     _REPO_ROOT,
-    CardExtractionTaskConfig,
+    CustomTaskConfig,
     CheckpointConfig,
     ClientConfig,
     ExaForgeConfig,
@@ -66,10 +66,10 @@ class TestSubConfigs:
         assert cfg.name == "generation"
         assert cfg.max_tokens == 500
 
-    def test_card_extraction_task(self) -> None:
-        cfg = CardExtractionTaskConfig(mode="data_card")
-        assert cfg.name == "card_extraction"
-        assert cfg.mode == "data_card"
+    def test_custom_task(self) -> None:
+        cfg = CustomTaskConfig(class_path="task:X", params={"mode": "data_card"})
+        assert cfg.name == "custom"
+        assert cfg.params["mode"] == "data_card"
 
     def test_text_directory_reader_resolves_path(self) -> None:
         cfg = TextDirectoryReaderConfig(input_dir=Path("relative/dir"))
@@ -110,8 +110,9 @@ class TestExaForgeConfig:
         data = {
             "aegis": {"auto_launch": True, "endpoints_file": "ep.txt"},
             "task": {
-                "name": "card_extraction",
-                "mode": "agent_card",
+                "name": "custom",
+                "class_path": "task:X",
+                "params": {"mode": "agent_card"},
                 "max_tokens": 3000,
             },
             "reader": {
@@ -133,8 +134,8 @@ class TestExaForgeConfig:
         cfg = ExaForgeConfig.from_yaml(path)
 
         assert cfg.aegis.auto_launch is True
-        assert isinstance(cfg.task, CardExtractionTaskConfig)
-        assert cfg.task.mode == "agent_card"
+        assert isinstance(cfg.task, CustomTaskConfig)
+        assert cfg.task.params["mode"] == "agent_card"
         assert isinstance(cfg.reader, JsonlReaderConfig)
         assert cfg.reader.text_field == "body"
         assert cfg.writer.buffer_size == 200

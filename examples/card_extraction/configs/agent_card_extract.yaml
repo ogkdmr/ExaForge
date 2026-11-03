@@ -14,8 +14,11 @@ aegis:
     # endpoints_file: omitted — ExaForge will write to local_runs/<timestamp>/aegis_endpoints.txt automatically
 
 task:
-    name: card_extraction
-    mode: agent_card                # model_card | agent_card | data_card
+    name: custom
+    class_path: task:CardExtractionTask
+    search_path: examples/card_extraction     # relative to the working directory (run from the repo root)
+    params:
+        mode: agent_card                # model_card | agent_card | data_card
     system_prompt: >-
         You are a helpful assistant specialised in analysing
         scientific texts for bioinformatics workflows.  

@@ -9,7 +9,6 @@ from __future__ import annotations
 from typing import Union
 
 from exaforge.config import (
-    CardExtractionTaskConfig,
     CustomTaskConfig,
     GenerationTaskConfig,
     QAGenerationTaskConfig,
@@ -17,14 +16,12 @@ from exaforge.config import (
 )
 
 from .base import BaseTask, ItemSkipped
-from .card_extraction import CardExtractionTask
 from .generation import GenerationTask
 from .loader import load_task_class
 from .qa_generation import QAGenerationTask
 
 __all__ = [
     "BaseTask",
-    "CardExtractionTask",
     "GenerationTask",
     "ItemSkipped",
     "QAGenerationTask",
@@ -34,7 +31,6 @@ __all__ = [
 
 _STRATEGIES: dict[str, tuple[type, type[BaseTask]]] = {
     "generation": (GenerationTaskConfig, GenerationTask),
-    "card_extraction": (CardExtractionTaskConfig, CardExtractionTask),
     "qa_generation": (QAGenerationTaskConfig, QAGenerationTask),
 }
 

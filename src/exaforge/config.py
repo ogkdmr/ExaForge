@@ -131,22 +131,6 @@ class GenerationTaskConfig(BaseConfig):
     top_p: float = 1.0
 
 
-class CardExtractionTaskConfig(BaseConfig):
-    """Config for the paper card-extraction task."""
-
-    name: Literal["card_extraction"] = "card_extraction"  # type: ignore[assignment]
-    mode: Literal["model_card", "agent_card", "data_card"] = "model_card"
-    system_prompt: str = (
-        "You are a helpful assistant specialised in analysing "
-        "scientific texts for bioinformatics workflows."
-    )
-    temperature: float = 0.3
-    max_tokens: int = 4000
-    top_p: float = 1.0
-    chunk_size: int = 0
-    character_limit: int = 0
-
-
 class QAGenerationTaskConfig(BaseConfig):
     """Config for the novel Q/A generation task."""
 
@@ -185,7 +169,6 @@ class CustomTaskConfig(BaseConfig):
 
 TaskConfigs = Union[
     GenerationTaskConfig,
-    CardExtractionTaskConfig,
     QAGenerationTaskConfig,
     CustomTaskConfig,
 ]

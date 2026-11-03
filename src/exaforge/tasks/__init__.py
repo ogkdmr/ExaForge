@@ -11,27 +11,23 @@ from typing import Union
 from exaforge.config import (
     CustomTaskConfig,
     GenerationTaskConfig,
-    QAGenerationTaskConfig,
     TaskConfigs,
 )
 
 from .base import BaseTask, ItemSkipped
 from .generation import GenerationTask
 from .loader import load_task_class
-from .qa_generation import QAGenerationTask
 
 __all__ = [
     "BaseTask",
     "GenerationTask",
     "ItemSkipped",
-    "QAGenerationTask",
     "get_task",
     "load_task_class",
 ]
 
 _STRATEGIES: dict[str, tuple[type, type[BaseTask]]] = {
     "generation": (GenerationTaskConfig, GenerationTask),
-    "qa_generation": (QAGenerationTaskConfig, QAGenerationTask),
 }
 
 

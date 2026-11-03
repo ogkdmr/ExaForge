@@ -6,11 +6,28 @@ import json
 
 import pytest
 
-from exaforge.config import QAGenerationTaskConfig
+from pathlib import Path
+
+from exaforge.config import CustomTaskConfig
 from exaforge.readers.base import InputItem
-from exaforge.tasks import QAGenerationTask, get_task
+from exaforge.tasks import get_task, load_task_class
 from exaforge.tasks.base import ItemSkipped
 from exaforge.writers.base import OutputRecord
+
+HERE = Path(__file__).parent
+QAGenerationTask = load_task_class("task:QAGenerationTask", HERE)
+
+
+def QAGenerationTaskConfig(**kwargs):  # type: ignore[no-untyped-def]  # noqa: N802
+    """Build the custom-task config a YAML would produce."""
+    system_prompt = kwargs.pop("system_prompt", "")
+    return CustomTaskConfig(
+        class_path="task:QAGenerationTask",
+        search_path=HERE,
+        system_prompt=system_prompt,
+        params=kwargs,
+    )
+
 
 _NOVEL_TEXT = "Once upon a time there was a brave knight. " * 200  # >5000 chars
 
@@ -243,10 +260,17 @@ class TestQAGenerationTask:
 
 class TestQAGenerationRegistry:
     def test_get_task_from_dict(self) -> None:
-        task = get_task({"name": "qa_generation"})
+        task = get_task(
+            {
+                "name": "custom",
+                "class_path": "task:QAGenerationTask",
+                "search_path": str(HERE),
+            }
+        )
         assert isinstance(task, QAGenerationTask)
 
     def test_get_task_from_config(self) -> None:
         cfg = QAGenerationTaskConfig(questions_per_novel=15)
         task = get_task(cfg)
         assert isinstance(task, QAGenerationTask)
+        assert task.config.questions_per_novel == 15

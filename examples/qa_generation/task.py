@@ -1,4 +1,4 @@
-"""Novel Q/A generation task.
+"""Novel Q/A generation task (example for the ExaForge swarm tooling).
 
 Generates reading-comprehension questions from fiction novels for
 pretraining Mamba-based state-space models.  Each novel produces
@@ -13,11 +13,12 @@ import logging
 import re
 from typing import Any
 
-from exaforge.config import QAGenerationTaskConfig
-from exaforge.readers.base import InputItem
-from exaforge.writers.base import OutputRecord
+from pydantic import BaseModel
 
-from .base import BaseTask, ItemSkipped
+from exaforge.config import CustomTaskConfig
+from exaforge.readers.base import InputItem
+from exaforge.tasks.base import BaseTask, ItemSkipped
+from exaforge.writers.base import OutputRecord
 
 logger = logging.getLogger(__name__)
 
@@ -25,11 +26,31 @@ logger = logging.getLogger(__name__)
 _CHARS_PER_TOKEN = 4
 
 
+_DEFAULT_SYSTEM_PROMPT = (
+    "You are an expert reading comprehension analyst. "
+    "You generate high-quality questions from fiction novels."
+)
+
+
+class QAParams(BaseModel):
+    """Task-specific settings, taken from ``task.params`` in the YAML."""
+
+    system_prompt: str = _DEFAULT_SYSTEM_PROMPT
+    questions_per_novel: int = 20
+    max_input_tokens: int = 110000
+    min_text_chars: int = 5000
+
+
 class QAGenerationTask(BaseTask):
     """Generate Who/Why/When/How/What/Where questions from novels."""
 
-    def __init__(self, config: QAGenerationTaskConfig) -> None:
-        self.config = config
+    def __init__(self, config: CustomTaskConfig) -> None:
+        self.config = QAParams(
+            **{
+                "system_prompt": config.system_prompt or _DEFAULT_SYSTEM_PROMPT,
+                **config.params,
+            }
+        )
 
     # ------------------------------------------------------------------
     # BaseTask interface

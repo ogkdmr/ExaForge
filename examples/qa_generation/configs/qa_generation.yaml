@@ -5,7 +5,7 @@
 # passages and temporal ordering metadata.
 #
 # Usage:
-#   exaforge run --config configs/task_configs/qa_generation.yaml
+#   exaforge run --config examples/qa_generation/configs/qa_generation.yaml
 
 aegis:
     config_path: /home/ogokdemir/ExaForge/configs/aegis_configs/single_file.yaml
@@ -13,7 +13,9 @@ aegis:
     wait_for_endpoints: true
 
 task:
-    name: qa_generation
+    name: custom
+    class_path: task:QAGenerationTask
+    search_path: examples/qa_generation     # relative to the working directory (run from the repo root)
     system_prompt: >-
         You are an expert reading comprehension analyst.
         You generate high-quality, diverse questions from fiction novels.
@@ -21,9 +23,10 @@ task:
     temperature: 0.7
     max_tokens: 18000 #maximum generated tokens
     top_p: 1.0
-    questions_per_novel: 20
-    max_input_tokens: 113000  # ~110K tokens; novels above this go to too-long.jsonl
-    min_text_chars: 5000      # cover pages / metadata are <500 chars; this filters them to too-short.jsonl
+    params:
+        questions_per_novel: 20
+        max_input_tokens: 113000  # ~110K tokens; novels above this go to too-long.jsonl
+        min_text_chars: 5000      # cover pages / metadata are <500 chars; this filters them to too-short.jsonl
 
 reader:
     name: jsonl

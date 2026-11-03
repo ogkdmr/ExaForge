@@ -11,7 +11,6 @@ from typing import Union
 from exaforge.config import (
     CardExtractionTaskConfig,
     GenerationTaskConfig,
-    JournalCardExtractionTaskConfig,
     QAGenerationTaskConfig,
     TaskConfigs,
 )
@@ -19,7 +18,6 @@ from exaforge.config import (
 from .base import BaseTask, ItemSkipped
 from .card_extraction import CardExtractionTask
 from .generation import GenerationTask
-from .journal_card_extraction import JournalCardExtractionTask
 from .qa_generation import QAGenerationTask
 
 __all__ = [
@@ -27,7 +25,6 @@ __all__ = [
     "CardExtractionTask",
     "GenerationTask",
     "ItemSkipped",
-    "JournalCardExtractionTask",
     "QAGenerationTask",
     "get_task",
 ]
@@ -36,7 +33,6 @@ _STRATEGIES: dict[str, tuple[type, type[BaseTask]]] = {
     "generation": (GenerationTaskConfig, GenerationTask),
     "card_extraction": (CardExtractionTaskConfig, CardExtractionTask),
     "qa_generation": (QAGenerationTaskConfig, QAGenerationTask),
-    "journal_card_extraction": (JournalCardExtractionTaskConfig, JournalCardExtractionTask),
 }
 
 

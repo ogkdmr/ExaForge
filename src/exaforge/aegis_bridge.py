@@ -8,6 +8,7 @@ for the endpoints file to appear.  Falls back gracefully when the
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +28,51 @@ def _aegis_available() -> bool:
         return True
     except ImportError:
         return False
+
+
+_HF_TOKEN_ENV_VARS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+
+
+def _is_placeholder(value: Optional[str]) -> bool:
+    """True for empty values and ``<TOKEN>``-style placeholders."""
+    v = (value or "").strip()
+    return not v or (v.startswith("<") and v.endswith(">"))
+
+
+def resolve_hf_token(configured: Optional[str]) -> Optional[str]:
+    """Resolve the Hugging Face token and export it as ``$HF_TOKEN``.
+
+    Aegis's ``submit_job`` runs ``qsub -v HF_TOKEN`` whenever its
+    ``hf_token`` argument is truthy, which forwards the *submitting
+    shell's* ``HF_TOKEN`` to the PBS job (the YAML value itself is never
+    used).  So the resolved token must live in ``os.environ`` for
+    gated-model downloads to work.
+
+    Precedence: ``$HF_TOKEN``, ``$HUGGING_FACE_HUB_TOKEN``, then the
+    YAML value.  Placeholders (``<TOKEN>``) and empty values count as
+    "no token" and yield ``None`` so Aegis skips ``-v HF_TOKEN``.  No
+    token is fine for models served from local weights.
+    """
+    token: Optional[str] = None
+    for var in _HF_TOKEN_ENV_VARS:
+        env_val = os.environ.get(var, "").strip()
+        if env_val:
+            logger.info("Using Hugging Face token from $%s", var)
+            token = env_val
+            break
+    if token is None and not _is_placeholder(configured):
+        token = (configured or "").strip()
+        logger.info("Using Hugging Face token from the Aegis config")
+
+    if token is None:
+        logger.warning(
+            "No Hugging Face token found (set $HF_TOKEN); gated model "
+            "downloads will fail. Ignore if using local model weights."
+        )
+        return None
+
+    os.environ["HF_TOKEN"] = token
+    return token
 
 
 def launch_aegis(config: AegisConfig) -> list[str]:
@@ -101,10 +147,16 @@ def launch_aegis(config: AegisConfig) -> list[str]:
     aegis_cfg.endpoints_file = str(run_endpoints_file)
 
     logger.info("Generating PBS script")
+    # Resolve the HF token BEFORE generating the script, then strip it from
+    # the Aegis config: Aegis serialises config.hf_token into the PBS script
+    # and the job's .aegis_config.yaml (on disk), and inside the job a
+    # config value (even a "<TOKEN>" placeholder) shadows $HF_TOKEN.  The
+    # token travels only via the environment (qsub -v HF_TOKEN).
+    hf_token = resolve_hf_token(getattr(aegis_cfg, "hf_token", None))
+    aegis_cfg.hf_token = None
     script = generate_pbs_script(aegis_cfg, run_dir=run_dir)
     script = script.replace("#PBS -N aegis", "#PBS -N exaforge", 1)
 
-    hf_token = aegis_cfg.hf_token
     logger.info("Submitting PBS job")
     job_id = submit_job(script, hf_token=hf_token, run_dir=run_dir)
 

@@ -39,7 +39,7 @@ exaforge = "exaforge.cli:main"
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "examples"]
 asyncio_mode = "auto"
 
 [tool.ruff]

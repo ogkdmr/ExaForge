@@ -1,0 +1,26 @@
+# Phase 0 swarm spike: ONE gpt-oss-120b instance (TP=4) on ONE node, with
+# tool calling enabled.  Token comes from $HF_TOKEN (not needed for local weights).
+port_start: 8000
+hf_home: /tmp/hf_home
+walltime: "0:30:00"
+account: ModCon
+queue: debug
+filesystems: flare:home
+conda_env: /home/ogokdemir/phd/Aegis/assets/condapacks/vllm_oss_conda_pack_01082026.tar.gz
+aegis_env: /home/ogokdemir/.conda/envs/exaforge-env/
+
+models:
+  - model: openai/gpt-oss-120b
+    instances: 1
+    tensor_parallel_size: 4
+    model_source: /flare/datasets/model-weights/hub/models--openai--gpt-oss-120b
+    download_weights: false
+    extra_vllm_args:
+      - --max-model-len
+      - "131072"
+      - --enable-auto-tool-choice   # VERIFY: gpt-oss parser name for the pinned vLLM
+      - --tool-call-parser
+      - openai
+
+wait: true
+bench: false

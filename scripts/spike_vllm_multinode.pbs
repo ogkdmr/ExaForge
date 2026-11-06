@@ -1,0 +1,128 @@
+#!/bin/bash -l
+#PBS -N swarm_vllm16
+#PBS -A ModCon
+#PBS -q debug-scaling
+#PBS -l select=16
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=flare:home
+#PBS -l place=scatter
+#PBS -j oe
+#
+# 16-node startup + tool-calling test: 3 gpt-oss-120b TP=4 instances per node
+# (48 instances) from ALCF's frameworks module, loaded straight from /opt/aurora
+# (NO conda pack / MPI-broadcast staging yet; this measures the baseline that
+# issue #15 is meant to improve).  Measures:
+#   - per-instance time-to-healthy (shared-filesystem import + weight load),
+#   - tool-call smoke test against ALL endpoints from the head node (cross-node),
+#   - a headless OpenClaude loop against one remote endpoint,
+#   - per-instance load while the 3 co-located instances are busy at once.
+# Usage (from the repo root):  qsub -o local_runs/ scripts/spike_vllm_multinode.pbs
+
+FW=${FRAMEWORKS_MODULE:-frameworks/2026.1.0}
+MODEL_DIR=${MODEL_DIR:-/flare/datasets/model-weights/hub/models--openai--gpt-oss-120b/snapshots/b5c939de8f754692c1647ca79fbf85e8c1e70f8a}
+MODEL_NAME=openai/gpt-oss-120b
+HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-1800}
+export HEALTH_TIMEOUT
+
+cd "${PBS_O_WORKDIR:-$PWD}"
+REPO=$PWD
+OUT=$REPO/local_runs/spike_c16_${PBS_JOBID%%.*}
+mkdir -p "$OUT"
+log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$OUT/job.log"; }
+cleanup() { touch "$OUT/STOP"; }
+trap cleanup EXIT
+
+export no_proxy=localhost,127.0.0.1,.hsn.cm.aurora.alcf.anl.gov,.cm.aurora.alcf.anl.gov
+NODES=$(sort -u "$PBS_NODEFILE" | wc -l)
+log "nodes=$NODES head=$(hostname)  /opt/aurora: $(ls /opt/aurora | tr '\n' ' ')"
+module load "$FW" || { log "FATAL: cannot load $FW"; exit 1; }
+module list 2>&1 | tee -a "$OUT/job.log" >/dev/null
+
+# --- launch one node-launcher per node ---------------------------------------
+T0=$(date +%s)
+mpiexec -n "$NODES" -ppn 1 --cpu-bind none bash "$REPO/scripts/vllm_node.sh" "$OUT" "$MODEL_DIR" "$FW" \
+    >"$OUT/mpiexec.log" 2>&1 &
+MPI_PID=$!
+
+# --- wait for every node to report ready (fail fast) -------------------------
+while :; do
+  READY=$(ls "$OUT"/node_*/ready 2>/dev/null | wc -l)
+  [ "$READY" -ge "$NODES" ] && break
+  kill -0 $MPI_PID 2>/dev/null || { log "FATAL: mpiexec exited early ($READY/$NODES nodes ready)"; tail -n 30 "$OUT/mpiexec.log"; exit 1; }
+  [ $(( $(date +%s) - T0 )) -gt $(( HEALTH_TIMEOUT + 300 )) ] && { log "FATAL: only $READY/$NODES nodes ready after timeout"; exit 1; }
+  sleep 10
+done
+log "all $NODES nodes reported after $(( $(date +%s) - T0 ))s"
+cat "$OUT"/node_*/FAILED 2>/dev/null | sort | uniq -c | tee -a "$OUT/job.log"
+
+cat "$OUT"/node_*/inst*.endpoint 2>/dev/null | sort >"$OUT/endpoints.txt"
+EXPECT=$(( NODES * 3 ))
+HEALTHY=$(wc -l <"$OUT/endpoints.txt")
+log "healthy endpoints: $HEALTHY / $EXPECT"
+if [ "$HEALTHY" -eq 0 ]; then log "FATAL: no healthy endpoints"; exit 1; fi
+
+# --- tool-call smoke test against every endpoint (cross-node) -----------------
+log "smoke test on all endpoints"
+xargs -a "$OUT/endpoints.txt" -P 16 -I{} bash -c \
+  'python '"$REPO"'/scripts/vllm_probe.py smoke http://{} '"$MODEL_NAME"' >"'"$OUT"'/smoke_{}.log" 2>&1 && echo "{} PASS" || echo "{} FAIL"' \
+  | sort >"$OUT/smoke_summary.txt"
+log "smoke PASS=$(grep -c PASS "$OUT/smoke_summary.txt") FAIL=$(grep -c FAIL "$OUT/smoke_summary.txt")"
+
+# --- headless OpenClaude against one remote endpoint ------------------------
+export PATH=/home/ogokdemir/.nvm/versions/node/v24.14.1/bin:$PATH
+EP=$(tail -n 1 "$OUT/endpoints.txt")
+if command -v openclaude >/dev/null; then
+  mkdir -p /tmp/oc_work && cd /tmp/oc_work
+  echo "Run the shell command: echo swarm-ok. Then reply with exactly the command's output." | \
+    env -u ANTHROPIC_API_KEY CLAUDE_CODE_USE_OPENAI=1 OPENAI_BASE_URL=http://$EP/v1 \
+        OPENAI_API_KEY=x OPENAI_MODEL="$MODEL_NAME" \
+        timeout 300 openclaude -p --bare --output-format json --no-session-persistence \
+        --permission-mode bypassPermissions --tools Bash >"$OUT/openclaude.json" 2>"$OUT/openclaude.err"
+  log "openclaude (remote $EP) exit=$? result: $(head -c 300 "$OUT/openclaude.json")"
+  cd "$REPO"
+fi
+
+# --- per-node simultaneous load on the 3 co-located instances ---------------
+log "starting local load tests (3 instances per node at once)"
+touch "$OUT/GO_BENCH"
+T1=$(date +%s)
+while [ "$(ls "$OUT"/node_*/bench_done 2>/dev/null | wc -l)" -lt "$NODES" ]; do
+  kill -0 $MPI_PID 2>/dev/null || break
+  [ $(( $(date +%s) - T1 )) -gt 900 ] && { log "load test timeout"; break; }
+  sleep 5
+done
+
+# --- summary ----------------------------------------------------------------
+python - "$OUT" <<'EOF' 2>&1 | tee -a "$OUT/job.log"
+import glob, json, statistics, sys, os
+out = sys.argv[1]
+t = []
+fails = 0
+for f in glob.glob(f"{out}/node_*/inst*.status"):
+    s = open(f).read().split()
+    if s[0] == "healthy":
+        t.append(int(s[1]))
+    else:
+        fails += 1
+if t:
+    t.sort()
+    print(f"time-to-healthy s: min={t[0]} median={statistics.median(t)} p90={t[int(0.9*(len(t)-1))]} max={t[-1]} (n={len(t)}, failed={fails})")
+rows = []
+for f in glob.glob(f"{out}/node_*/bench*.json"):
+    for line in open(f):
+        line = line.strip()
+        if line.startswith("{"):
+            rows.append(json.loads(line))
+if rows:
+    tps = [r["completion_tok_per_s"] for r in rows]
+    lat = [r["lat_p95_s"] for r in rows]
+    print(f"per-instance load @32 conc, 3 co-located instances busy: n={len(rows)} "
+          f"tok/s min={min(tps)} median={statistics.median(tps)} max={max(tps)}  "
+          f"p95 latency max={max(lat)}s  errors={sum(r['errors'] for r in rows)}")
+    print(f"aggregate completion tok/s (sum over instances): {round(sum(tps))}")
+EOF
+
+log "done; stopping instances"
+touch "$OUT/STOP"
+wait $MPI_PID 2>/dev/null
+exit 0

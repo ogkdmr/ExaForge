@@ -123,7 +123,7 @@ The interface (`exaforge.swarm.task.SwarmTask`):
 Each record runs as one agent: a harness process in its own process group, with its own workdir (prompt, output, an isolated home) in node-local temp space.
 
 - **Wall clock** (`timeout_s`): on expiry the agent's process group gets SIGTERM, then SIGKILL. Every attempt ends by killing whatever the agent left behind: its process group, plus every process carrying the attempt's `EXAFORGE_SWARM_AGENT` marker in its environment (which catches `setsid` children).
-- **Tokens** (`max_tokens`): checked against the usage the harness reports when it exits. Harnesses do not stream usage to the runner, so this flags an over-budget agent rather than stopping it mid-run. OpenClaude reports no usage against vLLM today, so for it only the wall clock applies.
+- **Tokens** (`max_tokens`): checked once, when the harness exits, against the usage it reports. An attempt over budget ends as `budget_exceeded`, with its answer kept in the quarantine record. The harnesses do not stream usage to the runner, so **the wall clock is the only limit that stops an agent while it runs**. OpenClaude reports no usage against vLLM today, so for it the token budget never triggers.
 - **Retries** (`max_retries`): for `timeout`, `failed` (crash, non-zero exit, harness-reported error) and `malformed` (no parseable harness output). `invalid` answers and `budget_exceeded` are final.
 - **KV admission** (`expected_context_tokens`): an agent starts only when an endpoint's KV budget has room for this much context. The default is the endpoint's maximum context: `max_context_tokens` from the endpoints file, or else the served model's `max_model_len`, which preflight reads from `GET /v1/models` (see the README).
 - **Context limit per call**: vLLM rejects a model call whose prompt plus requested `max_tokens` exceeds the served model's `max_model_len`. Claude Code asks for `max_tokens: 32000` on every call, so with a 131072-token model its prompts must stay under 99072 tokens. For long-context agents, lower it with `harness_options: {claude_code: {max_output_tokens: 8192}}`. Before any agent starts, the run refuses a per-call `max_tokens` that leaves no room for a prompt on an endpoint, and warns when the room left is below `expected_context_tokens`. (OpenClaude and Codex choose their own `max_tokens`; the adapters do not set it.)
@@ -135,7 +135,9 @@ Every record ends as **exactly one line** in one of two files in `--out`:
 | `results.jsonl` | `status: ok`: the validated `result`, plus `endpoint`, `model`, `usage`, `num_turns`, `attempt_log` |
 | `quarantine.jsonl` | Everything else, never dropped: `status` (`invalid`, `failed`, `timeout`, `malformed`, `budget_exceeded`, `render_error`, `admission_error`, `bad_input`), `reason`, the raw `stdout`, the `stderr_tail`, the parsed answer and validation `errors` |
 
-`summary.json` has the counts, p50/p95 task time and per-endpoint scheduler statistics, and `job-<run_id>.yaml` records the exact job. Re-running the same command resumes: records already in `results.jsonl` are skipped, and quarantined ones are tried again.
+`summary.json` has the counts, p50/p95 task time and per-endpoint scheduler statistics, and `job-<run_id>.yaml` records the exact job.
+
+**Re-runs.** Re-running the same command resumes the job. Items already in `results.jsonl` are skipped; every other item, **including each one in `quarantine.jsonl`**, runs again (the quarantine file keeps the earlier records). To stop retrying an item, take it out of the items file.
 
 ### Tools and harness options
 

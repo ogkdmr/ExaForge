@@ -156,6 +156,88 @@ class TestInferenceClient:
             await client.close()
 
 
+class TestReasoningAndUsage:
+    """Reasoning models (Ergo, gpt-oss) return the reasoning apart from the answer."""
+
+    async def _generate(self, body: dict) -> ChatResponse:
+        respx.post("http://node1:8000/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=body)
+        )
+        client = InferenceClient(_pool(), _config())
+        try:
+            req = ChatRequest(messages=[{"role": "user", "content": "hi"}])
+            return await client.generate(req)
+        finally:
+            await client.close()
+
+    @pytest.mark.parametrize("key", ["reasoning", "reasoning_content"])
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_reasoning_kept_apart_from_text(self, key: str) -> None:
+        body = {"choices": [{"message": {"content": "391", key: "17*23 is 391."}}]}
+        resp = await self._generate(body)
+        assert resp.text == "391"
+        assert resp.reasoning == "17*23 is 391."
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_vllm_usage_flattened(self) -> None:
+        # vLLM 0.26 chat completions: no completion_tokens_details, explicit nulls.
+        body = {
+            "choices": [{"message": {"content": "ok", "reasoning": None}}],
+            "usage": {
+                "prompt_tokens": 12,
+                "total_tokens": 52,
+                "completion_tokens": 40,
+                "prompt_tokens_details": None,
+            },
+        }
+        resp = await self._generate(body)
+        assert resp.reasoning == ""
+        assert resp.usage == {"prompt_tokens": 12, "completion_tokens": 40}
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_reasoning_tokens_when_reported(self) -> None:
+        body = {
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {
+                "prompt_tokens": 5,
+                "completion_tokens": 30,
+                "completion_tokens_details": {"reasoning_tokens": 22},
+            },
+        }
+        resp = await self._generate(body)
+        assert resp.usage == {
+            "prompt_tokens": 5,
+            "completion_tokens": 30,
+            "reasoning_tokens": 22,
+        }
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_tool_call_only_response(self) -> None:
+        body = {
+            "choices": [
+                {"message": {"content": None, "reasoning": "Use the tool.",
+                             "tool_calls": [{"function": {"name": "f"}}]}}
+            ],
+            "usage": {"prompt_tokens": 3, "completion_tokens": None},
+        }
+        resp = await self._generate(body)
+        assert resp.text == ""
+        assert resp.reasoning == "Use the tool."
+        assert resp.usage == {"prompt_tokens": 3}
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_absent_fields_keep_defaults(self) -> None:
+        resp = await self._generate(_chat_ok("plain"))
+        assert resp.text == "plain"
+        assert resp.reasoning == ""
+        assert resp.usage == {}
+
+
 class TestChatRequest:
     def test_defaults(self) -> None:
         req = ChatRequest(messages=[{"role": "user", "content": "hi"}])
@@ -181,3 +263,8 @@ class TestChatResponse:
     def test_failure(self) -> None:
         resp = ChatResponse(success=False, error="timeout")
         assert resp.text == ""
+
+    def test_new_fields_default_empty(self) -> None:
+        resp = ChatResponse(text="hello")
+        assert resp.reasoning == ""
+        assert resp.usage == {}

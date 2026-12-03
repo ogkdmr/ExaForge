@@ -57,7 +57,7 @@ class ChatResponse:
     Attributes
     ----------
     text : str
-        The generated text (empty string on failure).
+        The generated answer, ``message.content`` (empty string on failure).
     success : bool
         Whether the request succeeded.
     error : str
@@ -66,6 +66,16 @@ class ChatResponse:
         Which endpoint served the request.
     latency : float
         Wall-clock seconds for the request.
+    reasoning : str
+        The model's reasoning, when the server returns it apart from the
+        answer (``message.reasoning_content``, or ``message.reasoning`` as
+        vLLM >= 0.11 names it).  Empty when there is none.
+    usage : dict[str, int]
+        Token counts the server reported: ``prompt_tokens``,
+        ``completion_tokens`` (which include any reasoning tokens) and
+        ``reasoning_tokens`` (only when the server breaks them out as
+        ``usage.completion_tokens_details.reasoning_tokens``; vLLM's chat
+        completions do not).  Empty when the server sends no usage.
     """
 
     text: str = ""
@@ -73,6 +83,23 @@ class ChatResponse:
     error: str = ""
     endpoint_url: str = ""
     latency: float = 0.0
+    reasoning: str = ""
+    usage: dict[str, int] = field(default_factory=dict)
+
+
+def _token_usage(usage: Optional[dict[str, Any]]) -> dict[str, int]:
+    """Flatten an OpenAI ``usage`` object to the token counts we record."""
+    if not usage:
+        return {}
+    counts = {
+        key: usage[key]
+        for key in ("prompt_tokens", "completion_tokens")
+        if isinstance(usage.get(key), int)
+    }
+    details = usage.get("completion_tokens_details") or {}
+    if isinstance(details.get("reasoning_tokens"), int):
+        counts["reasoning_tokens"] = details["reasoning_tokens"]
+    return counts
 
 
 class InferenceClient:
@@ -192,16 +219,18 @@ class InferenceClient:
                 )
 
             data = resp.json()
-            text = (
-                data.get("choices", [{}])[0]
-                .get("message", {})
-                .get("content") or ""
-            )
+            message = data.get("choices", [{}])[0].get("message", {})
             return ChatResponse(
-                text=text,
+                text=message.get("content") or "",
                 success=True,
                 endpoint_url=ep.url,
                 latency=latency,
+                reasoning=(
+                    message.get("reasoning_content")
+                    or message.get("reasoning")
+                    or ""
+                ),
+                usage=_token_usage(data.get("usage")),
             )
 
         except httpx.TimeoutException:

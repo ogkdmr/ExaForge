@@ -110,22 +110,28 @@ def smoke(
         fn = call.get("function") or {}
         seen += [fn.get("name"), fn.get("arguments")]
 
-    names, args, content, reasoning = [], "", "", ""
+    # Deltas carry each tool call in fragments: reassemble them by index.
+    streamed: dict[int, dict[str, str]] = {}
+    content, reasoning = "", ""
     for choice in _stream(url, base):
         delta = choice.get("delta") or {}
         for tc in delta.get("tool_calls") or []:
-            fn = tc.get("function", {})
-            if fn.get("name"):
-                names.append(fn["name"])
-            args += fn.get("arguments") or ""
+            fn = tc.get("function") or {}
+            empty = {"name": "", "arguments": ""}
+            call = streamed.setdefault(tc.get("index", 0), empty)
+            call["name"] += fn.get("name") or ""
+            call["arguments"] += fn.get("arguments") or ""
         content += delta.get("content") or ""
         reasoning += _reasoning(delta)
-    good = "get_weather" in names
+    names = [streamed[i]["name"] for i in sorted(streamed)]
+    args = streamed[min(streamed)]["arguments"] if streamed else ""
+    good = bool(names) and names[0] == "get_weather"
     if good:
         json.loads(args)
     print(f"streaming tool call:     {'PASS' if good else 'FAIL'}  name={names} args={args!r}")
     ok &= good
-    seen += [content, reasoning, args, *names]
+    seen += [content, reasoning]
+    seen += [text for call in streamed.values() for text in call.values()]
 
     if expect_reasoning:
         ok &= _check_reasoning(url, model, max_tokens)

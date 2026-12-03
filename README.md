@@ -26,6 +26,10 @@ all with Lustre-filesystem-aware I/O and built-in checkpointing.
 - **Monitoring** — Rich progress bars, throughput counters, error tracking,
   and structured JSONL log files.
 - **YAML configuration** — every knob is exposed in a single YAML file.
+- **Agent swarms** — `exaforge swarm run` runs one headless coding agent
+  (OpenClaude, Claude Code, Codex) per input record against the endpoints,
+  with KV-aware admission, budgets, retries and quarantine. See
+  [Agent swarms](#agent-swarms-exaforge-swarm).
 
 ## Installation
 
@@ -86,6 +90,82 @@ skips already-completed items:
 exaforge run --config configs/paper_cards.yaml
 # Output: "Resuming: 12345 already done, 47655 pending"
 ```
+
+## Agent swarms (`exaforge swarm`)
+
+`exaforge swarm run` runs one headless coding agent per input record, up to
+`-k` at a time on this node, against running vLLM endpoints. The workload is a
+*task bundle*: a folder with a `task.yaml` manifest, a prompt template and an
+optional JSON Schema for the answer (see
+[docs/writing-a-task.md](docs/writing-a-task.md) and `examples/toy_echo/`).
+This is Phase 1 of `plans/swarm.md`: a single node (`--placement local`);
+`separate` and `colocated` placements come later.
+
+```bash
+exaforge swarm run --bundle examples/toy_echo --items examples/toy_echo/items.jsonl \
+    --endpoints aegis_endpoints.txt --model <served-model-name> \
+    --harness openclaude -k 4 --out /tmp/toy_out
+```
+
+**Harnesses** (`--harness`, binary from `PATH` or `--harness-bin`):
+
+| Harness | Endpoint API | Status |
+|---|---|---|
+| `openclaude` | OpenAI chat completions (`/v1`) | Verified on Aurora (vLLM gpt-oss-120b) |
+| `claude_code` | Anthropic Messages (`/v1/messages`) | Checked against a local mock of the API; **endpoint verification pending** (vLLM + Ergo) |
+| `codex` | OpenAI Responses (`/v1/responses`) | **Unverified**: built from the documented CLI config; refuses to start if `codex` is missing |
+
+Each agent gets a default-deny environment: only `PATH`, locale, `TZ`, `TERM`,
+`TMPDIR`, user and proxy variables are inherited, plus any names listed in the
+bundle's `agent.env_passthrough` or with `--env-passthrough NAME`. Tokens such
+as `HF_TOKEN` are never passed by default. On top of that it gets explicit
+endpoint settings, its own empty home in a per-agent workdir, the prompt on
+stdin, and the endpoint host added to `no_proxy` (harnesses honour
+`HTTPS_PROXY`, and the facility proxy cannot reach the endpoints). Agents still
+run with your file-system permissions; see the security model in
+[docs/writing-a-task.md](docs/writing-a-task.md#security-model).
+
+**Endpoints** (`--endpoints`): a plain Aegis endpoints file (one `host:port`
+per line), or a YAML file that also gives the served model name and a KV
+capacity model for admission:
+
+```yaml
+model: ergo                    # vLLM --served-model-name
+capacity:
+  kv_pool_bytes: 136GiB        # KV pool per endpoint
+  kv_bytes_per_token: 64KiB    # model-specific; or dense: {num_layers, num_kv_heads, head_dim, dtype_bytes}
+  per_sequence_bytes: 96MiB    # fixed per-sequence state
+  max_context_tokens: 131072   # optional: default is max_model_len from /v1/models
+  safety_factor: 0.9
+metrics: {enabled: true, interval_s: 10, max_kv_usage: 0.9}
+endpoints:
+  - host1:8000
+  - {url: host2:8000, capacity: {kv_pool_bytes: 800GiB}}
+```
+
+An agent keeps one endpoint for its whole run (retries go back to it when it
+has room, for the prefix cache), and is admitted to an endpoint only while the
+sum of the admitted agents' `per_sequence_bytes + expected_context_tokens x
+kv_bytes_per_token` stays within `kv_pool_bytes x safety_factor`. Otherwise it
+waits, or goes to another endpoint with room. With `metrics.enabled`, an
+endpoint whose `vllm:kv_cache_usage_perc` reaches `max_kv_usage`, or whose
+`vllm:num_preemptions_total` grew since the last sample, takes no new agents
+until it recovers. Without a capacity model only `-k` limits concurrency. By
+default the run first checks `GET /health` on every endpoint, drops dead ones,
+and reads `GET /v1/models`: the model name if none was given, and the served
+model's `max_model_len`, which becomes `max_context_tokens` when the endpoints
+file leaves it out. A model the endpoint does not serve stops the run
+(`--no-preflight` skips these checks; then `max_context_tokens` must be set).
+vLLM rejects calls whose prompt plus `max_tokens` exceeds `max_model_len`;
+Claude Code asks for 32000 per call unless the bundle sets
+`harness_options.claude_code.max_output_tokens`, and the run refuses to start
+if that leaves no room for a prompt.
+
+**Output** (`--out`): `results.jsonl` (validated results), `quarantine.jsonl`
+(everything else, with the raw output), `summary.json`, `monitor.jsonl` and
+`job-<run_id>.yaml`. Re-running the same command resumes: finished items are
+skipped and quarantined ones run again. Token budgets are checked when an
+agent's harness exits; only the wall-clock budget stops an agent mid-run.
 
 ## Configuration
 
@@ -292,6 +372,8 @@ exaforge launch     --config <yaml>              Launch Aegis endpoints only
 exaforge status     --config <yaml>              Show endpoint health + progress
 exaforge merge      <output_dir> [--output]      Merge shard JSONL files
 exaforge preprocess --input-dir --output-dir     Pack files into JSONL/ZIP shards
+exaforge swarm run  --bundle --items --endpoints --harness [-k N] [--out DIR]
+                                                 Run one coding agent per input record
 ```
 
 ### Preprocessing large input directories
@@ -384,6 +466,11 @@ exaforge merge /lus/flare/projects/MyProject/output --output merged.jsonl
 | `aegis_bridge.py` | Programmatic Aegis launch and wait |
 | `cli.py` | Typer CLI entry point |
 | `lustre.py` | Lustre-aware I/O utilities |
+| `swarm/task.py` | Task-bundle API: `task.yaml`, `SwarmTask`, `TemplateSwarmTask` |
+| `swarm/harness/` | One adapter per agent harness (OpenClaude, Claude Code, Codex) |
+| `swarm/scheduler.py` | Sticky, KV-aware endpoint admission and the vLLM `/metrics` signal |
+| `swarm/runner.py` | Per-node `AgentRunner`: subprocesses, budgets, retries, cleanup, output |
+| `swarm/placement/` | Where runners run (`local`; `separate` and `colocated` to come) |
 
 ### Adding a custom task
 

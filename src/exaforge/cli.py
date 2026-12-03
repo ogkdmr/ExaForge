@@ -7,6 +7,7 @@ Provides the ``exaforge`` console entry point with subcommands:
 * ``status``  — show endpoint health
 * ``merge``   — merge shard JSONL files into one
 * ``preprocess`` — batch files into JSONL shards or ZIP archives
+* ``swarm``   — run many headless coding agents (see ``exaforge swarm --help``)
 """
 
 from __future__ import annotations
@@ -23,12 +24,14 @@ from rich.console import Console
 from rich.table import Table
 
 from exaforge.config import ExaForgeConfig
+from exaforge.swarm.cli import swarm_app
 
 app = typer.Typer(
     name="exaforge",
     help="Distributed LLM inference on Aurora.",
     add_completion=False,
 )
+app.add_typer(swarm_app, name="swarm")
 console = Console()
 
 

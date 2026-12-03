@@ -1,0 +1,561 @@
+"""AgentRunner with a fake harness: concurrency, budgets, retries, process
+cleanup, quarantine, resume, and KV admission."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from exaforge.swarm.harness import (
+    ClaudeCodeAdapter,
+    CodexAdapter,
+    HarnessAdapter,
+    OpenClaudeAdapter,
+)
+from exaforge.swarm.runner import (
+    MARKER_ENV,
+    AgentRunner,
+    BadLine,
+    RunnerConfig,
+    item_key,
+    load_done_ids,
+    read_items,
+)
+from exaforge.swarm.scheduler import KVCapacity, Scheduler, SwarmEndpoint
+from exaforge.swarm.task import load_bundle
+from tests.swarm.helpers import (
+    echo_item,
+    is_alive,
+    marked_processes,
+    read_jsonl,
+    wait_until,
+    write_echo_bundle,
+)
+
+ENDPOINT = "http://node1.hsn.example:8000"
+
+
+def make_runner(
+    tmp_path: Path,
+    bundle: Path,
+    harness: HarnessAdapter,
+    endpoints: list[SwarmEndpoint] | None = None,
+    **config: Any,
+) -> AgentRunner:
+    settings = {"concurrency": 4, "timeout_s": 30.0, "kill_grace_s": 0.3, **config}
+    return AgentRunner(
+        load_bundle(bundle),
+        harness,
+        Scheduler(endpoints or [SwarmEndpoint(ENDPOINT, "toy-model")]),
+        tmp_path / "out",
+        config=RunnerConfig(**settings),
+        workdir_root=tmp_path / "work",
+    )
+
+
+def outputs(runner: AgentRunner) -> tuple[list[dict], list[dict]]:
+    return (
+        read_jsonl(runner.out_dir / "results.jsonl"),
+        read_jsonl(runner.out_dir / "quarantine.jsonl"),
+    )
+
+
+def max_overlap(log: Path) -> int:
+    events = []
+    for line in log.read_text().splitlines():
+        kind, ts, _ = line.split()
+        events.append((float(ts), 1 if kind == "start" else -1))
+    running = peak = 0
+    for _, delta in sorted(events):
+        running += delta
+        peak = max(peak, running)
+    return peak
+
+
+def pids_left_by_fake(runner: AgentRunner) -> list[int]:
+    pids = []
+    for path in runner.work_root.rglob("fake_pids.txt"):
+        pids += [int(p) for p in path.read_text().split()]
+    return pids
+
+
+async def test_end_to_end(tmp_path: Path, echo_bundle: Path, fake_harness: str) -> None:
+    runner = make_runner(tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness))
+    summary = await runner.run([echo_item(f"i{n}") for n in range(5)])
+    results, quarantine = outputs(runner)
+    assert quarantine == []
+    assert sorted(r["id"] for r in results) == [f"i{n}" for n in range(5)]
+    first = next(r for r in results if r["id"] == "i0")
+    assert first["status"] == "ok" and first["result"] == {"echo": "w-i0"}
+    assert first["endpoint"] == ENDPOINT and first["model"] == "toy-model"
+    assert first["harness"] == "openclaude" and first["attempts"] == 1
+    assert first["usage"] == {
+        "input_tokens": 1200,
+        "output_tokens": 34,
+        "total_tokens": 1234,
+    }
+    assert (
+        first["num_turns"] == 2
+        and first["harness_meta"]["session_id"] == "fake-session"
+    )
+    assert summary["status_counts"] == {"ok": 5} and summary["attempts"] == 5
+    assert (
+        json.loads((runner.out_dir / "summary.json").read_text())["run_id"]
+        == runner.run_id
+    )
+    assert summary["task_time_s"]["p95"] is not None
+    assert not runner.work_root.exists()  # workdirs cleaned up
+    assert marked_processes(runner.run_id) == []
+
+
+async def test_concurrency_is_bounded_by_k(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = tmp_path / "fake.log"
+    monkeypatch.setenv("FAKE_HARNESS_LOG", str(log))
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        OpenClaudeAdapter(fake_harness),
+        concurrency=3,
+        env_passthrough=("FAKE_HARNESS_LOG",),
+    )
+    start = time.monotonic()
+    summary = await runner.run(
+        [echo_item(f"i{n}", mode="sleep", sleep=0.5) for n in range(9)]
+    )
+    elapsed = time.monotonic() - start
+    assert summary["status_counts"] == {"ok": 9}
+    assert max_overlap(log) == 3
+    assert 1.5 <= elapsed < 4.5  # three waves of 0.5 s, not nine
+
+
+async def test_timeout_kills_the_process_tree_and_retries(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        OpenClaudeAdapter(fake_harness),
+        timeout_s=1.0,
+        max_retries=1,
+        keep_workdirs=True,
+    )
+    start = time.monotonic()
+    summary = await runner.run([echo_item("stuck", mode="hang"), echo_item("fine")])
+    assert time.monotonic() - start < 10
+    results, quarantine = outputs(runner)
+    assert [r["id"] for r in results] == ["fine"]
+    (record,) = quarantine
+    assert record["status"] == "timeout" and record["attempts"] == 2
+    assert [a["status"] for a in record["attempt_log"]] == ["timeout", "timeout"]
+    assert all(0.9 < a["duration_s"] < 5 for a in record["attempt_log"])
+    assert "wall-clock budget" in record["reason"]
+    pids = pids_left_by_fake(runner)
+    assert len(pids) == 4  # a same-group child and a setsid child per attempt
+    assert wait_until(lambda: not any(is_alive(p) for p in pids))
+    assert marked_processes(runner.run_id) == []
+    assert summary["status_counts"] == {"timeout": 1, "ok": 1}
+
+
+async def test_cancel_kills_every_agent(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        OpenClaudeAdapter(fake_harness),
+        concurrency=2,
+        keep_workdirs=True,
+    )
+    run = asyncio.create_task(
+        runner.run([echo_item(f"h{n}", mode="hang") for n in range(3)])
+    )
+    for _ in range(200):
+        await asyncio.sleep(0.05)
+        if len(pids_left_by_fake(runner)) == 4:
+            break
+    assert len(marked_processes(runner.run_id)) >= 4  # 2 fakes + their children
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    pids = pids_left_by_fake(runner)
+    assert wait_until(lambda: not any(is_alive(p) for p in pids))
+    assert marked_processes(runner.run_id) == []
+    results, quarantine = outputs(runner)
+    assert results == [] and quarantine == []  # unfinished items are redone on resume
+    summary = json.loads((runner.out_dir / "summary.json").read_text())
+    assert summary["interrupted"] is True
+
+
+async def test_leftovers_of_a_finished_agent_are_killed(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    runner = make_runner(
+        tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), keep_workdirs=True
+    )
+    await runner.run([echo_item("o1", mode="orphan")])
+    results, _ = outputs(runner)
+    assert results[0]["status"] == "ok"
+    pids = pids_left_by_fake(runner)
+    assert len(pids) == 2
+    assert wait_until(lambda: not any(is_alive(p) for p in pids))
+
+
+async def test_flaky_harness_succeeds_on_retry(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_HARNESS_STATE", str(tmp_path))
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        OpenClaudeAdapter(fake_harness),
+        max_retries=2,
+        env_passthrough=("FAKE_HARNESS_STATE",),
+    )
+    await runner.run([echo_item("f1", mode="flaky")])
+    (record,), quarantine = outputs(runner)
+    assert quarantine == []
+    assert record["status"] == "ok" and record["attempts"] == 2
+    assert [a["status"] for a in record["attempt_log"]] == ["failed", "ok"]
+    assert record["attempt_log"][0]["returncode"] == 4
+
+
+@pytest.mark.parametrize(
+    "mode, status, attempts, evidence",
+    [
+        ("crash", "failed", 2, ("stderr_tail", "simulated crash")),
+        ("malformed", "malformed", 2, ("stdout", "this is {not json")),
+        ("is_error", "failed", 2, ("reason", "API Error: 500")),
+        ("invalid", "invalid", 1, ("errors", "unexpected property 'unexpected'")),
+    ],
+)
+async def test_failures_are_quarantined_never_dropped(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    mode: str,
+    status: str,
+    attempts: int,
+    evidence: tuple[str, str],
+) -> None:
+    runner = make_runner(
+        tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), max_retries=1
+    )
+    summary = await runner.run([echo_item("x", mode=mode)])
+    results, (record,) = outputs(runner)
+    assert results == []
+    assert record["id"] == "x" and record["status"] == status
+    assert record["attempts"] == attempts and len(record["attempt_log"]) == attempts
+    field, text = evidence
+    assert text in str(record[field])
+    assert summary["status_counts"] == {status: 1}
+
+
+async def test_invalid_answer_keeps_what_was_parsed(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    runner = make_runner(tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness))
+    await runner.run([echo_item("x", mode="invalid")])
+    _, (record,) = outputs(runner)
+    assert record["parsed"] == {"unexpected": True}
+    assert record["answer"] == '{"unexpected": true}'
+
+
+async def test_token_budget(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        OpenClaudeAdapter(fake_harness),
+        max_tokens=10_000,
+        max_retries=2,
+    )
+    await runner.run([echo_item("big", mode="big_usage"), echo_item("small")])
+    results, (record,) = outputs(runner)
+    assert [r["id"] for r in results] == ["small"]
+    assert (
+        record["status"] == "budget_exceeded" and record["attempts"] == 1
+    )  # not retried
+    assert "1100000 tokens (budget 10000)" in record["reason"]
+    assert record["answer"] == '{"echo": "w-big"}'  # the answer is kept
+
+
+async def test_resume_skips_finished_items(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    harness = OpenClaudeAdapter(fake_harness)
+    first = make_runner(tmp_path, echo_bundle, harness)
+    await first.run([echo_item("a"), echo_item("b"), echo_item("bad", mode="invalid")])
+    second = make_runner(tmp_path, echo_bundle, harness)
+    summary = await second.run(
+        [echo_item("a"), echo_item("b"), echo_item("bad"), echo_item("c")]
+    )
+    assert summary["skipped"] == {"already_done": 2}
+    assert summary["status_counts"] == {"ok": 2}  # "bad" (now fine) and "c"
+    results, quarantine = outputs(second)
+    assert sorted(r["id"] for r in results) == ["a", "b", "bad", "c"]
+    assert [q["id"] for q in quarantine] == ["bad"]  # the history stays
+    assert load_done_ids(second.out_dir / "results.jsonl") == {"a", "b", "bad", "c"}
+
+
+async def test_torn_last_line_is_repaired(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "results.jsonl").write_text(
+        json.dumps({"id": "a", "status": "ok"}) + '\n{"id": "b", "sta'
+    )
+    runner = make_runner(tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness))
+    summary = await runner.run([echo_item("a"), echo_item("b")])
+    assert summary["skipped"] == {"already_done": 1}
+    lines = (out / "results.jsonl").read_text().splitlines()
+    assert json.loads(lines[-1])["id"] == "b"  # appended on its own line
+
+
+async def test_bad_input_duplicates_and_render_errors(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    runner = make_runner(tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness))
+    items: list[Any] = [
+        echo_item("a"),
+        BadLine(2, "{oops", "not JSON"),
+        {"word": "no id"},
+        echo_item("a"),
+        {"id": "missing-fields"},
+    ]
+    summary = await runner.run(items)
+    results, quarantine = outputs(runner)
+    assert [r["id"] for r in results] == ["a"]
+    assert summary["skipped"] == {"bad_input": 2, "duplicate_id": 1}
+    statuses = sorted((q["id"] or "", q["status"]) for q in quarantine)
+    assert statuses == [
+        ("", "bad_input"),
+        ("", "bad_input"),
+        ("missing-fields", "render_error"),
+    ]
+
+
+async def test_limit(tmp_path: Path, echo_bundle: Path, fake_harness: str) -> None:
+    runner = make_runner(
+        tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), limit=2
+    )
+    summary = await runner.run([echo_item(f"i{n}") for n in range(5)])
+    assert summary["items_to_do"] == 2 and summary["status_counts"] == {"ok": 2}
+
+
+async def test_kv_admission_bounds_concurrency(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = tmp_path / "fake.log"
+    monkeypatch.setenv("FAKE_HARNESS_LOG", str(log))
+    capacity = KVCapacity(
+        kv_pool_bytes=2 * 4096,
+        kv_bytes_per_token=1,
+        max_context_tokens=4096,
+        safety_factor=1.0,
+    )
+    endpoint = SwarmEndpoint(ENDPOINT, "toy-model", capacity=capacity)
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        OpenClaudeAdapter(fake_harness),
+        endpoints=[endpoint],
+        concurrency=6,
+        env_passthrough=("FAKE_HARNESS_LOG",),
+    )
+    summary = await runner.run(
+        [echo_item(f"i{n}", mode="sleep", sleep=0.3) for n in range(6)]
+    )
+    assert summary["status_counts"] == {"ok": 6}
+    assert max_overlap(log) == 2  # the KV budget, not K, is the limit
+    (stats,) = summary["scheduler"]["endpoints"]
+    assert stats["peak_active"] == 2 and stats["peak_reserved_fraction"] == 1.0
+
+
+async def test_admission_error_when_nothing_fits(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    capacity = KVCapacity(
+        kv_pool_bytes=1000,
+        kv_bytes_per_token=1,
+        max_context_tokens=4096,
+        safety_factor=1.0,
+    )
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        OpenClaudeAdapter(fake_harness),
+        endpoints=[SwarmEndpoint(ENDPOINT, "m", capacity=capacity)],
+        expected_context_tokens=2000,
+    )
+    await runner.run([echo_item("a")])
+    _, (record,) = outputs(runner)
+    assert record["status"] == "admission_error" and record["attempts"] == 0
+
+
+async def test_codex_output_through_the_runner(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    runner = make_runner(tmp_path, echo_bundle, CodexAdapter(fake_harness))
+    await runner.run([echo_item("c1")])
+    (record,), quarantine = outputs(runner)
+    assert quarantine == []
+    assert record["result"] == {"echo": "w-c1"} and record["harness"] == "codex"
+    assert record["usage"]["total_tokens"] == 1234
+
+
+SECRETS = {
+    "HF_TOKEN": "hf_secret_value",
+    "GH_TOKEN": "ghp_secret_value",
+    "AWS_SECRET_ACCESS_KEY": "aws_secret_value",
+    "MY_SERVICE_API_KEY": "service_secret_value",
+    "ANTHROPIC_AUTH_TOKEN": "anthropic_secret_value",
+    "OPENAI_API_KEY": "openai_secret_value",
+}
+
+
+def seen_by_fake(record: dict) -> dict:
+    workdir = Path(record["attempt_log"][0]["workdir"])
+    return json.loads((workdir / "fake_invocation.json").read_text())
+
+
+@pytest.mark.parametrize(
+    "adapter", [OpenClaudeAdapter, ClaudeCodeAdapter, CodexAdapter]
+)
+async def test_secrets_in_the_runner_env_do_not_reach_the_harness(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: type[HarnessAdapter],
+) -> None:
+    for name, value in SECRETS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("NCBI_API_KEY", "wanted-by-the-task")
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        adapter(fake_harness),
+        keep_workdirs=True,
+        env_passthrough=("NCBI_API_KEY",),
+    )
+    await runner.run([echo_item("e1")])
+    (record,), _ = outputs(runner)
+    assert record["status"] == "ok"
+    env = seen_by_fake(record)["env"]
+    for name, value in SECRETS.items():
+        assert value not in env.values(), name
+    assert "HF_TOKEN" not in env and "GH_TOKEN" not in env
+    assert env["NCBI_API_KEY"] == "wanted-by-the-task"  # passed through by name
+    assert env["LC_ALL"] == "C.UTF-8" and env["PATH"]
+    assert env["HOME"].startswith(str(runner.work_root))  # isolated
+
+
+async def test_the_process_sees_the_adapter_env(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "real-secret")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    runner = make_runner(
+        tmp_path, echo_bundle, ClaudeCodeAdapter(fake_harness), keep_workdirs=True
+    )
+    await runner.run([echo_item("e1")])
+    (record,), _ = outputs(runner)
+    assert record["status"] == "ok"
+    workdir = Path(record["attempt_log"][0]["workdir"])
+    seen = seen_by_fake(record)
+    env = seen["env"]
+    assert (
+        env["ANTHROPIC_BASE_URL"] == ENDPOINT and env["ANTHROPIC_MODEL"] == "toy-model"
+    )
+    assert "ANTHROPIC_AUTH_TOKEN" not in env and "CLAUDECODE" not in env
+    assert env["HOME"] == str(workdir / "home")
+    assert env[MARKER_ENV] == f"{runner.run_id}/{item_key('e1')}/1"
+    assert "node1.hsn.example" in env["no_proxy"].split(",")
+    assert seen["cwd"] == str(workdir)
+    assert "ECHO=w-e1" in seen["prompt"]  # delivered on stdin
+    assert seen["argv"][-2:] == ["--tools", "Bash"]
+
+
+async def test_bundle_and_run_passthrough_are_merged(
+    tmp_path: Path, fake_harness: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = write_echo_bundle(
+        tmp_path,
+        agent={"tools": ["Bash"], "timeout_s": 30, "env_passthrough": ["FROM_BUNDLE"]},
+    )
+    monkeypatch.setenv("FROM_BUNDLE", "1")
+    monkeypatch.setenv("FROM_RUN", "2")
+    monkeypatch.setenv("NOT_LISTED", "3")
+    runner = make_runner(
+        tmp_path,
+        bundle,
+        OpenClaudeAdapter(fake_harness),
+        keep_workdirs=True,
+        env_passthrough=("FROM_RUN", "FROM_BUNDLE"),
+    )
+    assert runner.env_passthrough == ("FROM_BUNDLE", "FROM_RUN")
+    await runner.run([echo_item("p1")])
+    (record,), _ = outputs(runner)
+    env = seen_by_fake(record)["env"]
+    assert (env["FROM_BUNDLE"], env["FROM_RUN"]) == ("1", "2")
+    assert "NOT_LISTED" not in env
+
+
+async def test_missing_binary_fails_cleanly(tmp_path: Path, echo_bundle: Path) -> None:
+    runner = make_runner(
+        tmp_path, echo_bundle, OpenClaudeAdapter(str(tmp_path / "nope")), max_retries=0
+    )
+    await runner.run([echo_item("a")])
+    _, (record,) = outputs(runner)
+    assert record["status"] == "failed" and "could not start" in record["reason"]
+
+
+def test_read_items(tmp_path: Path) -> None:
+    path = tmp_path / "items.jsonl"
+    path.write_text('{"id": "a"}\n\n[1, 2]\nnot json\n{"id": "b"}\n')
+    items = list(read_items(path))
+    assert items[0] == {"id": "a"} and items[3] == {"id": "b"}
+    assert isinstance(items[1], BadLine) and items[1].line_no == 3
+    assert isinstance(items[2], BadLine) and "not JSON" in items[2].error
+
+
+def test_item_key_is_safe_and_unique() -> None:
+    assert item_key("a/b c") != item_key("a_b_c")
+    assert "/" not in item_key("../../etc/passwd") and " " not in item_key("a b")
+
+
+def test_runner_config_validation() -> None:
+    with pytest.raises(ValueError):
+        RunnerConfig(concurrency=0)
+    with pytest.raises(ValueError):
+        RunnerConfig(timeout_s=0)
+    with pytest.raises(ValueError):
+        RunnerConfig(max_retries=-1)
+    for reserved in ("HOME", "OPENAI_API_KEY", "CLAUDE_CONFIG_DIR", "EXAFORGE_SWARM_X"):
+        with pytest.raises(ValueError, match="set by the harness adapter"):
+            RunnerConfig(env_passthrough=(reserved,))
+    with pytest.raises(ValueError, match="not a variable name"):
+        RunnerConfig(env_passthrough=("BAD-NAME",))

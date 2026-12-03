@@ -1,0 +1,237 @@
+"""Placement ``local``: one agent runner on this node (Phase 1)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import signal
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any, TypeVar
+
+import httpx
+from pydantic import ValidationError
+
+from exaforge.config import MonitorConfig
+from exaforge.monitor import Monitor
+from exaforge.swarm.endpoints import fetch_served_models, load_endpoints, probe_health
+from exaforge.swarm.harness import HarnessAdapter, get_harness
+from exaforge.swarm.job import SwarmJob
+from exaforge.swarm.placement.base import Placement, SwarmSetupError
+from exaforge.swarm.runner import AgentRunner, read_items
+from exaforge.swarm.scheduler import Scheduler, SwarmEndpoint, VLLMMetricsSource
+from exaforge.swarm.task import load_bundle
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+
+class LocalPlacement(Placement):
+    name = "local"
+
+    def run(self, job: SwarmJob) -> dict[str, Any]:
+        runner = prepare_runner(job)
+        monitor = Monitor(
+            MonitorConfig(
+                enable_rich=False, log_file=Path(job.out_dir) / "monitor.jsonl"
+            ),
+            endpoint_urls=[ep.url for ep in runner.scheduler.endpoints],
+        )
+        runner.on_progress = monitor.on_progress
+        runner.on_failure = monitor.record_failure
+        try:
+            return run_until_signalled(runner.run(read_items(job.items)))
+        finally:
+            monitor.close()
+
+
+def prepare_runner(job: SwarmJob) -> AgentRunner:
+    """Load the bundle, check the harness and the endpoints, and build the
+    runner.  Every problem found here is a :class:`SwarmSetupError`."""
+    try:
+        task = load_bundle(job.bundle)
+    except (OSError, ValueError, TypeError, ImportError, ValidationError) as exc:
+        raise SwarmSetupError(f"Cannot load task bundle {job.bundle}: {exc}") from None
+
+    options = task.manifest.harness_options.get(job.harness, {})
+    try:
+        harness = get_harness(job.harness, job.harness_bin, **options)
+    except (ValueError, TypeError) as exc:
+        raise SwarmSetupError(str(exc)) from None
+    report = harness.healthcheck()
+    if not report.ok:
+        raise SwarmSetupError(report.message)
+    logger.info("harness: %s", report.message)
+    for warning in harness.check_tools(task.manifest.agent.tools):
+        logger.warning(warning)
+
+    if not Path(job.items).is_file():
+        raise SwarmSetupError(f"Items file not found: {job.items}")
+
+    try:
+        endpoint_set = load_endpoints(job.endpoints, model=job.model)
+    except (OSError, ValueError, ValidationError) as exc:
+        raise SwarmSetupError(f"Cannot load endpoints {job.endpoints}: {exc}") from None
+    endpoints = endpoint_set.endpoints
+    if job.preflight:
+        asyncio.run(preflight(endpoints))
+    endpoints = [ep for ep in endpoints if ep.healthy]
+    unknown = [ep.url for ep in endpoints if not ep.model]
+    if unknown:
+        raise SwarmSetupError(
+            f"Served model name unknown for {unknown}: pass --model or set `model:` "
+            "in an endpoints YAML"
+        )
+    fill_max_context(endpoints)
+
+    config = job.runner_config(task.manifest)
+    check_output_headroom(harness, endpoints, config.expected_context_tokens)
+    for ep in endpoints:
+        if ep.capacity is not None:
+            logger.info(
+                "%s: KV budget %.1f GiB -> %d agent(s) at %s tokens of context",
+                ep.url,
+                ep.capacity.budget_bytes / 2**30,
+                ep.capacity.max_agents(config.expected_context_tokens),
+                config.expected_context_tokens or ep.capacity.max_context_tokens,
+            )
+    metrics = endpoint_set.metrics
+    scheduler = Scheduler(
+        endpoints,
+        metrics=VLLMMetricsSource() if metrics.enabled else None,
+        metrics_interval_s=metrics.interval_s,
+        max_kv_usage=metrics.max_kv_usage,
+    )
+    runner = AgentRunner(
+        task,
+        harness,
+        scheduler,
+        job.out_dir,
+        config=config,
+        workdir_root=job.workdir_root,
+    )
+    unset = [name for name in runner.env_passthrough if name not in os.environ]
+    if unset:
+        logger.warning("env_passthrough variable(s) not set, so not passed: %s", unset)
+    Path(job.out_dir).mkdir(parents=True, exist_ok=True)
+    job.write_yaml(Path(job.out_dir) / f"job-{runner.run_id}.yaml")
+    return runner
+
+
+def fill_max_context(endpoints: list[SwarmEndpoint]) -> None:
+    """Give every KV capacity model a ``max_context_tokens``: the one set
+    in the endpoints file, else the endpoint's ``max_model_len``."""
+    for ep in endpoints:
+        if ep.capacity is None or ep.capacity.max_context_tokens is not None:
+            continue
+        if ep.max_model_len is None:
+            raise SwarmSetupError(
+                f"max_context_tokens is unknown for {ep.url}: set "
+                "capacity.max_context_tokens in the endpoints file, or run with "
+                "preflight on so it is read from GET /v1/models (max_model_len)"
+            )
+        ep.capacity = ep.capacity.model_copy(
+            update={"max_context_tokens": ep.max_model_len}
+        )
+        logger.info(
+            "%s: max_context_tokens = %d (max_model_len)", ep.url, ep.max_model_len
+        )
+
+
+def check_output_headroom(
+    harness: HarnessAdapter,
+    endpoints: list[SwarmEndpoint],
+    expected_context_tokens: int | None,
+) -> None:
+    """Make sure prompt + per-call ``max_tokens`` can stay under each
+    endpoint's context limit: fail if the harness's ``max_tokens`` leaves no
+    room for a prompt at all, warn if it leaves less than the expected
+    context."""
+    per_call = harness.output_tokens_per_call()
+    if per_call is None:
+        return
+    hint = f"set harness_options.{harness.name}.max_output_tokens in task.yaml"
+    for ep in endpoints:
+        limit = ep.max_model_len or (
+            ep.capacity.max_context_tokens if ep.capacity else None
+        )
+        if limit is None:
+            continue
+        room = limit - per_call
+        if room <= 0:
+            raise SwarmSetupError(
+                f"{harness.name} asks for max_tokens={per_call} per call, but "
+                f"{ep.url} allows {limit} tokens in total; {hint}"
+            )
+        if expected_context_tokens is not None and expected_context_tokens > room:
+            logger.warning(
+                "%s: with max_tokens=%d per call, prompts over %d tokens exceed the "
+                "context limit (%d) and are rejected, but agents expect %d tokens "
+                "of context; %s",
+                ep.url,
+                per_call,
+                room,
+                limit,
+                expected_context_tokens,
+                hint,
+            )
+
+
+async def preflight(endpoints: list[SwarmEndpoint]) -> None:
+    """Drop endpoints that fail ``/health``; then read ``/v1/models`` on the
+    rest for the model name (if none was given) and its ``max_model_len``."""
+    await probe_health(endpoints)
+    down = [ep.url for ep in endpoints if not ep.healthy]
+    if down:
+        logger.warning(
+            "%d endpoint(s) failed GET /health and are excluded: %s", len(down), down
+        )
+    healthy = [ep for ep in endpoints if ep.healthy]
+    if not healthy:
+        raise SwarmSetupError(
+            f"No endpoint answered GET /health ({len(endpoints)} tried). Are the "
+            "vLLM instances up and reachable from this node? (--no-preflight "
+            "skips this check)"
+        )
+    await asyncio.gather(*(_read_models(ep) for ep in healthy))
+
+
+async def _read_models(ep: SwarmEndpoint) -> None:
+    try:
+        served = await fetch_served_models(ep.url)
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("could not read %s/v1/models: %s", ep.url, exc)
+        return
+    if not ep.model and served:
+        ep.model = next(iter(served))
+        logger.info("served model at %s: %s", ep.url, ep.model)
+    if served and ep.model not in served:
+        raise SwarmSetupError(
+            f"{ep.url} serves {sorted(served)}, not {ep.model!r}: check --model or "
+            "`model:` in the endpoints file"
+        )
+    ep.max_model_len = served.get(ep.model)
+
+
+def run_until_signalled(coro: Coroutine[Any, Any, T]) -> T:
+    """``asyncio.run`` that turns SIGTERM (PBS walltime, ``qdel``) into a
+    cancellation, so every agent's process group is killed on the way out."""
+
+    async def main() -> T:
+        loop = asyncio.get_running_loop()
+        current = asyncio.current_task()
+        assert current is not None
+        installed = False
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.add_signal_handler(signal.SIGTERM, current.cancel)
+            installed = True
+        try:
+            return await coro
+        finally:
+            if installed:
+                loop.remove_signal_handler(signal.SIGTERM)
+
+    return asyncio.run(main())

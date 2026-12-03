@@ -38,6 +38,7 @@ from exaforge.swarm.harness.base import (
     HarnessCommand,
     HarnessResult,
     TokenUsage,
+    require_absolute,
 )
 
 PROVIDER_ID = "exaforge"
@@ -107,7 +108,7 @@ class CodexAdapter(HarnessAdapter):
     def build_command(
         self, task: AgentTask, endpoint: EndpointRef, workdir: Path
     ) -> HarnessCommand:
-        codex_home = workdir / "codex_home"
+        codex_home = require_absolute(workdir) / "codex_home"
         codex_home.mkdir(parents=True, exist_ok=True)
         (codex_home / "config.toml").write_text(
             self.render_config(endpoint), encoding="utf-8"

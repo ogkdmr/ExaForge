@@ -515,6 +515,37 @@ def test_passthrough_reaches_the_harness(
     assert "HF_TOKEN" not in env  # only what is named
 
 
+def test_executable_paths_are_made_absolute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert OpenClaudeAdapter("./bin/oc").binary == str(tmp_path / "bin" / "oc")
+    assert ClaudeCodeAdapter("bin/claude").binary == str(tmp_path / "bin" / "claude")
+    assert CodexAdapter("~/x/codex").binary == str(Path("~/x/codex").expanduser())
+    assert CodexAdapter("/opt/codex").binary == "/opt/codex"
+    assert OpenClaudeAdapter().binary == "openclaude"  # bare: found on PATH
+    cmd = ClaudeCodeAdapter("./bin/claude").build_command(TASK, EP, tmp_path)
+    assert cmd.argv[0] == str(tmp_path / "bin" / "claude")
+
+
+@pytest.mark.parametrize(
+    "adapter", [OpenClaudeAdapter, ClaudeCodeAdapter, CodexAdapter]
+)
+def test_generated_paths_are_absolute(adapter: type, tmp_path: Path) -> None:
+    task = AgentTask("i", "p", ("Bash",), {"type": "object"})
+    cmd = adapter().build_command(task, EP, tmp_path)
+    paths = [str(cmd.stdin_path)]
+    paths += [
+        cmd.env[k] for k in ("HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR") if k in cmd.env
+    ]
+    for flag in ("--output-last-message", "--output-schema"):
+        if flag in cmd.argv:
+            paths.append(cmd.argv[cmd.argv.index(flag) + 1])
+    assert paths and all(Path(p).is_absolute() for p in paths), paths
+    with pytest.raises(ValueError, match="absolute"):
+        adapter().build_command(task, EP, Path("relative/workdir"))
+
+
 def test_registry() -> None:
     assert set(HARNESSES) == {"openclaude", "claude_code", "codex"}
     with pytest.raises(ValueError, match="Unknown harness"):

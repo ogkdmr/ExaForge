@@ -311,19 +311,74 @@ async def test_resume_skips_finished_items(
     assert load_done_ids(second.out_dir / "results.jsonl") == {"a", "b", "bad", "c"}
 
 
-async def test_torn_last_line_is_repaired(
+def parse_every_line(path: Path) -> list[dict]:
+    """Strict JSONL read: every line must be a JSON object."""
+    return [json.loads(line) for line in path.read_text().split("\n") if line]
+
+
+@pytest.mark.parametrize("name", ["results.jsonl", "quarantine.jsonl"])
+async def test_torn_fragment_is_archived_not_kept(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str, name: str
+) -> None:
+    """Review #4793026435: after a crash mid-write, the torn fragment must not
+    stay in the file as a malformed record."""
+    out = tmp_path / "out"
+    out.mkdir()
+    kept = json.dumps(
+        {"id": "a", "status": "ok" if name == "results.jsonl" else "failed"}
+    )
+    fragment = '{"id": "b", "sta'
+    (out / name).write_text(kept + "\n" + fragment)
+    runner = make_runner(tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness))
+    await runner.run([echo_item("a"), echo_item("b"), echo_item("c", mode="invalid")])
+    records = parse_every_line(out / name)  # a strict reader no longer fails
+    assert records[0] == json.loads(kept)
+    (sidecar,) = out.glob(f"{name}.torn.*")
+    assert sidecar.read_text() == fragment  # archived, not dropped
+    assert not list(out.glob("*.torn.*.tmp"))
+
+
+def test_repair_jsonl_tail_edge_cases(tmp_path: Path) -> None:
+    from exaforge.swarm.runner import repair_jsonl_tail
+
+    path = tmp_path / "r.jsonl"
+    assert repair_jsonl_tail(path) is None  # missing
+    path.write_bytes(b"")
+    assert repair_jsonl_tail(path) is None and path.read_bytes() == b""
+    path.write_bytes(b'{"a": 1}\n')
+    assert repair_jsonl_tail(path) is None and path.read_bytes() == b'{"a": 1}\n'
+
+    cases = {
+        b'{"id": "x", "st': b"",  # fragment only: the file becomes empty
+        b'{"a": 1}\n42': b'{"a": 1}\n',  # JSON, but not a record
+        b'{"a": 1}\n{"s": "\xc3': b'{"a": 1}\n',  # cut mid UTF-8 character
+        b'{"a": 1}\n' + b'{"big": "' + b"y" * 200_000: b'{"a": 1}\n',  # > one chunk
+    }
+    for content, remains in cases.items():
+        path.write_bytes(content)
+        for old in tmp_path.glob("r.jsonl.torn.*"):
+            old.unlink()
+        sidecar = repair_jsonl_tail(path)
+        assert sidecar is not None and path.read_bytes() == remains
+        assert sidecar.read_bytes() == content[len(remains) :]
+
+    big = b'{"long": "' + b"z" * 200_000 + b'"}'
+    path.write_bytes(b'{"a": 1}\n' + big)  # complete, only the newline is missing
+    assert repair_jsonl_tail(path) is None
+    assert path.read_bytes() == b'{"a": 1}\n' + big + b"\n"
+
+
+async def test_complete_record_without_newline_is_kept(
     tmp_path: Path, echo_bundle: Path, fake_harness: str
 ) -> None:
     out = tmp_path / "out"
     out.mkdir()
-    (out / "results.jsonl").write_text(
-        json.dumps({"id": "a", "status": "ok"}) + '\n{"id": "b", "sta'
-    )
+    (out / "results.jsonl").write_text(json.dumps({"id": "a", "status": "ok"}))
     runner = make_runner(tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness))
     summary = await runner.run([echo_item("a"), echo_item("b")])
     assert summary["skipped"] == {"already_done": 1}
-    lines = (out / "results.jsonl").read_text().splitlines()
-    assert json.loads(lines[-1])["id"] == "b"  # appended on its own line
+    assert [r["id"] for r in parse_every_line(out / "results.jsonl")] == ["a", "b"]
+    assert not list(out.glob("*.torn.*"))
 
 
 async def test_bad_input_duplicates_and_render_errors(
@@ -559,3 +614,64 @@ def test_runner_config_validation() -> None:
             RunnerConfig(env_passthrough=(reserved,))
     with pytest.raises(ValueError, match="not a variable name"):
         RunnerConfig(env_passthrough=("BAD-NAME",))
+
+
+async def test_relative_harness_path_survives_the_cwd_change(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review #4793026320: ``--harness-bin ./bin/x`` must still start once the
+    runner runs the harness inside its workdir."""
+    import shutil
+
+    launch = tmp_path / "launch"
+    (launch / "bin").mkdir(parents=True)
+    shutil.copy(fake_harness, launch / "bin" / "fake")
+    monkeypatch.chdir(launch)
+    adapter = OpenClaudeAdapter("./bin/fake")
+    assert adapter.healthcheck().ok
+    runner = make_runner(tmp_path, echo_bundle, adapter, max_retries=0)
+    await runner.run([echo_item("r1")])
+    results, quarantine = outputs(runner)
+    assert quarantine == [], quarantine[0]["reason"] if quarantine else None
+    assert results[0]["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "adapter", [OpenClaudeAdapter, ClaudeCodeAdapter, CodexAdapter]
+)
+async def test_relative_workdir_root_is_resolved(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: type[HarnessAdapter],
+) -> None:
+    """Review #4793026382: with ``--workdir-root work`` the generated HOME,
+    CODEX_HOME and Codex output paths must not resolve under the attempt
+    directory once the harness runs there."""
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    runner = AgentRunner(
+        load_bundle(echo_bundle),
+        adapter(fake_harness),
+        Scheduler([SwarmEndpoint(ENDPOINT, "toy-model")]),
+        Path("out"),
+        config=RunnerConfig(timeout_s=30, max_retries=0, keep_workdirs=True),
+        workdir_root=Path("work"),
+    )
+    assert runner.work_root.is_absolute()
+    await runner.run([echo_item("w1")])
+    results, quarantine = outputs(runner)
+    assert quarantine == [], quarantine[0]["stderr_tail"] if quarantine else None
+    seen = seen_by_fake(results[0])
+    work = str(tmp_path / "work")
+    for key in ("HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+        if key in seen["env"]:
+            assert os.path.isabs(seen["env"][key]) and seen["env"][key].startswith(work)
+    for flag in ("--output-last-message", "--output-schema"):
+        if flag in seen["argv"]:
+            assert os.path.isabs(seen["argv"][seen["argv"].index(flag) + 1])

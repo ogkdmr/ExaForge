@@ -421,3 +421,58 @@ async def test_fetch_served_models() -> None:
     respx.get("http://node2:8000/v1/models").mock(return_value=httpx.Response(404))
     with pytest.raises(httpx.HTTPStatusError):
         await fetch_served_models("http://node2:8000")
+
+
+class TestStalePressure:
+    """Review #4793026255: a pause set by the live signal must not outlive it."""
+
+    async def test_lost_signal_lifts_the_pause(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        a = endpoint("a", agents_at_1k=10)
+        metrics = FakeMetrics({a.url: KVSample(0.95, 0)})
+        sched = Scheduler([a], metrics=metrics, max_kv_usage=0.9)
+        await sched.refresh_metrics()
+        assert a.pressured
+        del metrics.samples[a.url]  # /metrics now fails for this endpoint
+        await sched.refresh_metrics()
+        assert not a.pressured
+        lease = await asyncio.wait_for(sched.acquire("i", 1000), 1)
+        assert lease.endpoint is a  # admitted on the static capacity model
+        assert "static capacity model" in caplog.text
+
+    async def test_long_waits_are_rechecked_and_surfaced(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        a = endpoint("a", agents_at_1k=10)
+        metrics = FakeMetrics({a.url: KVSample(0.95, 0)})  # stays high
+        sched = Scheduler([a], metrics=metrics, recheck_s=0.01, stall_warning_s=0.05)
+        await sched.refresh_metrics()
+        waiter = asyncio.create_task(sched.acquire("i", 1000))
+        await asyncio.sleep(0.2)
+        assert not waiter.done()
+        assert (
+            "has waited" in caplog.text
+            and "paused by the live KV signal" in caplog.text
+        )
+        assert sched.stats()["longest_wait_s"] >= 0.05
+        # The pause lifts without any notification: the bounded wait re-checks.
+        a.pressured = False
+        assert (await asyncio.wait_for(waiter, 1)).endpoint is a
+
+    async def test_metrics_loop_survives_a_failing_refresh(self) -> None:
+        a = endpoint("a", agents_at_1k=10)
+        sched = Scheduler([a], metrics=FakeMetrics({}), metrics_interval_s=0.01)
+        calls = 0
+
+        async def flaky_refresh() -> None:
+            nonlocal calls
+            calls += 1
+            a.pressured = True
+            if calls == 2:
+                raise RuntimeError("bug while processing a sample")
+
+        sched.refresh_metrics = flaky_refresh  # type: ignore[method-assign]
+        async with sched:
+            await asyncio.sleep(0.1)
+        assert calls >= 4  # the loop kept going after the error

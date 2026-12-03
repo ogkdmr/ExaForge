@@ -137,7 +137,7 @@ Every record ends as **exactly one line** in one of two files in `--out`:
 
 `summary.json` has the counts, p50/p95 task time and per-endpoint scheduler statistics, and `job-<run_id>.yaml` records the exact job.
 
-**Re-runs.** Re-running the same command resumes the job. Items already in `results.jsonl` are skipped; every other item, **including each one in `quarantine.jsonl`**, runs again (the quarantine file keeps the earlier records). To stop retrying an item, take it out of the items file.
+**Re-runs.** Re-running the same command resumes the job. Items already in `results.jsonl` are skipped; every other item, **including each one in `quarantine.jsonl`**, runs again (the quarantine file keeps the earlier records). To stop retrying an item, take it out of the items file. If a crash left a half-written last line in either file, it is moved to `<file>.torn.<time>` before anything is appended, so both files stay valid JSONL.
 
 ### Tools and harness options
 

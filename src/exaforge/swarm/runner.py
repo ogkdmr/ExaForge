@@ -19,7 +19,8 @@ Timeouts, crashes and unparseable output are retried up to
 ``max_retries`` times.  Every item ends as exactly one line in
 ``results.jsonl`` (status ``ok``) or ``quarantine.jsonl`` (anything else,
 with the raw output), so no output is ever dropped.  Re-running with the
-same ``--out`` skips items already in ``results.jsonl``.
+same ``--out`` skips items already in ``results.jsonl``; a last line torn
+by a crash is first moved to a ``.torn.<time>`` sidecar.
 """
 
 from __future__ import annotations
@@ -259,7 +260,9 @@ class AgentRunner:
             if workdir_root
             else (Path(tempfile.gettempdir()) / f"exaforge-swarm-{getpass.getuser()}")
         )
-        self.work_root = root / self.run_id
+        # Absolute: harnesses run with their attempt dir as cwd, so a relative
+        # root would make every generated path resolve beneath it again.
+        self.work_root = (root / self.run_id).resolve()
         self.on_progress = on_progress
         self.on_failure = on_failure
         self.status_counts: Counter[str] = Counter()
@@ -283,9 +286,9 @@ class AgentRunner:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         results_path = self.out_dir / RESULTS_FILE
         quarantine_path = self.out_dir / QUARANTINE_FILE
-        done = load_done_ids(results_path)
         for path in (results_path, quarantine_path):
-            _terminate_torn_line(path)
+            repair_jsonl_tail(path)
+        done = load_done_ids(results_path)
         started, started_at = time.monotonic(), _now()
         interrupted = False
         with (
@@ -441,6 +444,7 @@ class AgentRunner:
         ep = lease.endpoint
         key = item_key(agent_task.task_id)
         workdir = self.work_root / key / f"attempt{attempt_no}"
+        assert workdir.is_absolute(), workdir
         shutil.rmtree(workdir, ignore_errors=True)
         workdir.mkdir(parents=True)
         self._attempts += 1
@@ -711,11 +715,53 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _terminate_torn_line(path: Path) -> None:
-    """Make sure an append starts on a fresh line after a crash mid-write."""
-    if not path.is_file() or path.stat().st_size == 0:
-        return
+def repair_jsonl_tail(path: Path) -> Path | None:
+    """Make an append-only JSONL file safe to append to after a crash.
+
+    A last line without its newline is kept (the newline is added) when it
+    is a complete JSON object.  Anything else is a torn write: the fragment
+    is copied to ``<file>.torn.<UTC time>`` and cut off the file, so strict
+    JSONL readers never meet it.  Returns the sidecar path, if one was made.
+    """
+    if not path.is_file():
+        return None
     with open(path, "rb+") as fh:
-        fh.seek(-1, os.SEEK_END)
-        if fh.read(1) != b"\n":
+        size = fh.seek(0, os.SEEK_END)
+        if size == 0:
+            return None
+        fh.seek(size - 1)
+        if fh.read(1) == b"\n":
+            return None
+        start = _last_line_start(fh, size)
+        fh.seek(start)
+        tail = fh.read(size - start)
+        try:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+            complete = isinstance(json.loads(tail.decode("utf-8")), dict)
+        except ValueError:
+            complete = False
+        if complete:
+            fh.seek(size)
             fh.write(b"\n")
+            return None
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        sidecar = path.with_name(f"{path.name}.torn.{stamp}")
+        sidecar.write_bytes(tail)  # archive first, then cut
+        fh.truncate(start)
+    logger.warning(
+        "%s ended in a torn record (%d bytes); moved it to %s", path, len(tail), sidecar
+    )
+    return sidecar
+
+
+def _last_line_start(fh: IO[bytes], size: int) -> int:
+    """Offset just past the last newline before *size* (0 if there is none),
+    read backwards in chunks so large files are not loaded."""
+    pos = size
+    while pos > 0:
+        step = min(1 << 16, pos)
+        pos -= step
+        fh.seek(pos)
+        newline = fh.read(step).rfind(b"\n")
+        if newline != -1:
+            return pos + newline + 1
+    return 0

@@ -179,7 +179,9 @@ class HarnessAdapter(ABC):
     Parameters
     ----------
     binary : str, optional
-        Executable name or path; defaults to :attr:`default_binary`.
+        Executable name (looked up on ``PATH``) or path; defaults to
+        :attr:`default_binary`.  A relative path is made absolute here,
+        against the launch directory, because agents run in their workdirs.
     api_key : str
         Key passed to the endpoint (vLLM ignores it unless ``--api-key``).
     extra_args : sequence of str
@@ -202,7 +204,7 @@ class HarnessAdapter(ABC):
         api_key: str = DUMMY_API_KEY,
         extra_args: Sequence[str] = (),
     ) -> None:
-        self.binary = binary or self.default_binary
+        self.binary = resolve_executable(binary or self.default_binary)
         self.api_key = api_key
         self.extra_args = list(extra_args)
 
@@ -301,6 +303,7 @@ class HarnessAdapter(ABC):
         endpoint host exempted from any HTTP proxy, and an empty ``HOME``
         inside the workdir (no user settings, hooks, credentials or memory
         files).  Adapters add their own variables on top."""
+        require_absolute(workdir)
         env = harness_env(passthrough=task.env_passthrough)
         if endpoint.host:
             add_no_proxy(env, endpoint.host)
@@ -311,9 +314,29 @@ class HarnessAdapter(ABC):
 
     def write_prompt(self, task: AgentTask, workdir: Path) -> Path:
         """Write the prompt to ``workdir/prompt.txt`` (fed on stdin)."""
-        path = workdir / "prompt.txt"
+        path = require_absolute(workdir) / "prompt.txt"
         path.write_text(task.prompt, encoding="utf-8")
         return path
+
+
+def require_absolute(workdir: Path) -> Path:
+    """Refuse a relative workdir.  The harness runs with the workdir as its
+    cwd, so every path an adapter derives from it (HOME, CODEX_HOME, output
+    files) must be absolute or it would resolve beneath the workdir again."""
+    if not Path(workdir).is_absolute():
+        raise ValueError(f"workdir must be an absolute path, got {str(workdir)!r}")
+    return Path(workdir)
+
+
+def resolve_executable(binary: str) -> str:
+    """An explicit path (``./bin/claude``, ``~/bin/claude``) becomes absolute
+    now, while the working directory is still the launch directory; a bare
+    name (``claude``) is left for the ``PATH`` lookup."""
+    expanded = os.path.expanduser(binary)
+    separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
+    if any(sep in expanded for sep in separators):
+        return os.path.abspath(expanded)
+    return expanded
 
 
 def harness_env(

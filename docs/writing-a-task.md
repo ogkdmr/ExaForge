@@ -48,6 +48,8 @@ Optional hooks on `BaseTask`:
 - `build_records(item, response_text, parsed)`: fan one response out into several output records.
 - Raise `ItemSkipped(reason, skip_type)` from `prepare_messages` to skip an item (for example too long); skipped items are written to `<skip_type>.jsonl` and counted.
 
+`parse_response` and `build_records` receive the answer only (`message.content`). If the server also returns the model's reasoning or token usage, ExaForge adds them as `reasoning` and `usage` to the first record you build from that response, so your task does not need to handle them. A metadata key of the same name from your task takes precedence.
+
 ## 2. Point a config at it
 
 ```yaml

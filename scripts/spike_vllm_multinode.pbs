@@ -23,6 +23,7 @@
 #   qsub -o local_runs/ scripts/spike_vllm_multinode.pbs           # gpt-oss, 16 nodes
 #   qsub -o local_runs/ -l select=1 -q debug -v ENV_FILE=scripts/presets/ergo.env \
 #        scripts/spike_vllm_multinode.pbs                          # Ergo, 1 node
+# Results: local_runs/spike_<SPIKE_TAG>_<jobid>/ (the preset sets SPIKE_TAG).
 # Dry run, no job or GPU needed (prints EXPECT and every instance's command):
 #   DRY_RUN=1 PBS_NODEFILE=<file of host names> bash scripts/spike_vllm_multinode.pbs
 

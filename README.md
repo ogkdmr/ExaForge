@@ -199,6 +199,19 @@ writer:
     base_name: results   # Output file prefix
 ```
 
+Each output line is `{"id": ..., "response": ..., <metadata>}`, where `response`
+is the answer (`message.content`). Two optional keys are added when the server
+returns them:
+
+- `reasoning`: the model's reasoning, which reasoning models served with a
+  reasoning parser (Ergo, gpt-oss) return apart from the answer.
+- `usage`: `prompt_tokens`, `completion_tokens` (which include the reasoning
+  tokens), and `reasoning_tokens` if the server reports it separately (vLLM's
+  chat completions do not).
+
+They go on the first record built from a response, so a fan-out task does not
+repeat them, and a task metadata key of the same name takes precedence.
+
 ### Client section
 
 ```yaml
@@ -228,6 +241,43 @@ checkpoint:
     enabled: true
     checkpoint_file: checkpoint.json
 ```
+
+## Model backends
+
+ExaForge talks to any OpenAI-compatible endpoint, and Aegis launches them.
+Per-model launch settings live in `configs/aegis_configs/`. For example,
+`ergo.yaml` and `ergo_16.yaml` run Amazon Ergo as one TP=4 x PP=3 instance per
+node, using the per-model Aegis fields (`pipeline_parallel_size`, `env`, `numa`,
+`prewarm`, ...) of the Aegis `ergo-support` branch.
+
+Without Aegis, `scripts/spike_vllm_multinode.pbs` starts the same servers from the
+ALCF `frameworks` module, then checks them: time to healthy, tool calls on every
+endpoint, a headless OpenClaude loop, and a load test. The model comes from a
+preset, `ENV_FILE`, in `scripts/presets/` (default `gpt-oss.env`):
+
+| Variable | Meaning |
+|---|---|
+| `MODEL_DIR`, `SERVED_MODEL_NAME` | Weights, and the model name clients send |
+| `INSTANCES_PER_NODE`, `TILES_PER_INSTANCE` | Layout: instance *k* gets tiles *kT* to *kT+T-1* and port `PORT_START`+*k* (default 8000) |
+| `VLLM_ARGS` | The rest of `vllm serve`, including TP/PP (no argument may contain spaces) |
+| `NUMA` (`socket0`/`none`), `PREWARM` (`harmony`/`none`) | As the Aegis fields of the same name |
+| `SMOKE_ARGS`, `HEALTH_TIMEOUT`, `FRAMEWORKS_MODULE` | Probe flags, startup wait, software stack |
+| `SPIKE_TAG` | Run directory `local_runs/spike_<tag>_<jobid>/` (`c16` for gpt-oss, `ergo`) |
+
+Values already in the environment (`qsub -v`) override the preset.
+
+```bash
+qsub -o local_runs/ scripts/spike_vllm_multinode.pbs       # 3 x gpt-oss-120b per node, 16 nodes
+qsub -o local_runs/ -l select=1 -q debug -v ENV_FILE=scripts/presets/ergo.env \
+     scripts/spike_vllm_multinode.pbs                      # 1 x Ergo, 1 node
+DRY_RUN=1 PBS_NODEFILE=nodes.txt bash scripts/spike_vllm_multinode.pbs   # print the plan only
+```
+
+`scripts/vllm_probe.py smoke URL MODEL` checks tool calls, streaming and not.
+Add `--expect-reasoning` for models that always reason: the answer must come
+back in `content`, the reasoning in its own field (`reasoning_content` or
+`reasoning`), and no control-token text may leak into either. `bench` measures
+throughput under concurrency.
 
 ## CLI reference
 

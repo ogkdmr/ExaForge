@@ -16,7 +16,7 @@ import importlib
 import importlib.util
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .base import BaseTask
 
@@ -25,6 +25,19 @@ def load_task_class(
     class_path: str, search_path: Optional[Path] = None
 ) -> type[BaseTask]:
     """Resolve ``"module:Class"`` to a :class:`BaseTask` subclass."""
+    cls = load_class(class_path, search_path)
+    if not (isinstance(cls, type) and issubclass(cls, BaseTask)):
+        raise TypeError(f"{class_path!r} is not a BaseTask subclass")
+    return cls
+
+
+def load_class(class_path: str, search_path: Optional[Path] = None) -> Any:
+    """Resolve ``"module:Name"`` to the named attribute of the module.
+
+    Same loading rules as :func:`load_task_class` (unique module names
+    per folder, folder on ``sys.path``) but without the type check, so
+    other plug-in points (e.g. swarm tasks) can reuse it.
+    """
     module_ref, sep, cls_name = class_path.partition(":")
     if not sep or not module_ref or not cls_name:
         raise ValueError(
@@ -57,11 +70,8 @@ def load_task_class(
         module = importlib.import_module(module_ref)
 
     try:
-        cls = getattr(module, cls_name)
+        return getattr(module, cls_name)
     except AttributeError:
         raise ImportError(
             f"Module {module_ref!r} has no class {cls_name!r}"
         ) from None
-    if not (isinstance(cls, type) and issubclass(cls, BaseTask)):
-        raise TypeError(f"{class_path!r} is not a BaseTask subclass")
-    return cls

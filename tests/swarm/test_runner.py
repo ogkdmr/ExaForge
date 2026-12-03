@@ -559,3 +559,26 @@ def test_runner_config_validation() -> None:
             RunnerConfig(env_passthrough=(reserved,))
     with pytest.raises(ValueError, match="not a variable name"):
         RunnerConfig(env_passthrough=("BAD-NAME",))
+
+
+async def test_relative_harness_path_survives_the_cwd_change(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review #4793026320: ``--harness-bin ./bin/x`` must still start once the
+    runner runs the harness inside its workdir."""
+    import shutil
+
+    launch = tmp_path / "launch"
+    (launch / "bin").mkdir(parents=True)
+    shutil.copy(fake_harness, launch / "bin" / "fake")
+    monkeypatch.chdir(launch)
+    adapter = OpenClaudeAdapter("./bin/fake")
+    assert adapter.healthcheck().ok
+    runner = make_runner(tmp_path, echo_bundle, adapter, max_retries=0)
+    await runner.run([echo_item("r1")])
+    results, quarantine = outputs(runner)
+    assert quarantine == [], quarantine[0]["reason"] if quarantine else None
+    assert results[0]["status"] == "ok"

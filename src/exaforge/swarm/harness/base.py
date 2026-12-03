@@ -179,7 +179,9 @@ class HarnessAdapter(ABC):
     Parameters
     ----------
     binary : str, optional
-        Executable name or path; defaults to :attr:`default_binary`.
+        Executable name (looked up on ``PATH``) or path; defaults to
+        :attr:`default_binary`.  A relative path is made absolute here,
+        against the launch directory, because agents run in their workdirs.
     api_key : str
         Key passed to the endpoint (vLLM ignores it unless ``--api-key``).
     extra_args : sequence of str
@@ -202,7 +204,7 @@ class HarnessAdapter(ABC):
         api_key: str = DUMMY_API_KEY,
         extra_args: Sequence[str] = (),
     ) -> None:
-        self.binary = binary or self.default_binary
+        self.binary = resolve_executable(binary or self.default_binary)
         self.api_key = api_key
         self.extra_args = list(extra_args)
 
@@ -314,6 +316,17 @@ class HarnessAdapter(ABC):
         path = workdir / "prompt.txt"
         path.write_text(task.prompt, encoding="utf-8")
         return path
+
+
+def resolve_executable(binary: str) -> str:
+    """An explicit path (``./bin/claude``, ``~/bin/claude``) becomes absolute
+    now, while the working directory is still the launch directory; a bare
+    name (``claude``) is left for the ``PATH`` lookup."""
+    expanded = os.path.expanduser(binary)
+    separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
+    if any(sep in expanded for sep in separators):
+        return os.path.abspath(expanded)
+    return expanded
 
 
 def harness_env(

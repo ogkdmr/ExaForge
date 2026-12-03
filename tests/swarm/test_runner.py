@@ -311,19 +311,74 @@ async def test_resume_skips_finished_items(
     assert load_done_ids(second.out_dir / "results.jsonl") == {"a", "b", "bad", "c"}
 
 
-async def test_torn_last_line_is_repaired(
+def parse_every_line(path: Path) -> list[dict]:
+    """Strict JSONL read: every line must be a JSON object."""
+    return [json.loads(line) for line in path.read_text().split("\n") if line]
+
+
+@pytest.mark.parametrize("name", ["results.jsonl", "quarantine.jsonl"])
+async def test_torn_fragment_is_archived_not_kept(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str, name: str
+) -> None:
+    """Review #4793026435: after a crash mid-write, the torn fragment must not
+    stay in the file as a malformed record."""
+    out = tmp_path / "out"
+    out.mkdir()
+    kept = json.dumps(
+        {"id": "a", "status": "ok" if name == "results.jsonl" else "failed"}
+    )
+    fragment = '{"id": "b", "sta'
+    (out / name).write_text(kept + "\n" + fragment)
+    runner = make_runner(tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness))
+    await runner.run([echo_item("a"), echo_item("b"), echo_item("c", mode="invalid")])
+    records = parse_every_line(out / name)  # a strict reader no longer fails
+    assert records[0] == json.loads(kept)
+    (sidecar,) = out.glob(f"{name}.torn.*")
+    assert sidecar.read_text() == fragment  # archived, not dropped
+    assert not list(out.glob("*.torn.*.tmp"))
+
+
+def test_repair_jsonl_tail_edge_cases(tmp_path: Path) -> None:
+    from exaforge.swarm.runner import repair_jsonl_tail
+
+    path = tmp_path / "r.jsonl"
+    assert repair_jsonl_tail(path) is None  # missing
+    path.write_bytes(b"")
+    assert repair_jsonl_tail(path) is None and path.read_bytes() == b""
+    path.write_bytes(b'{"a": 1}\n')
+    assert repair_jsonl_tail(path) is None and path.read_bytes() == b'{"a": 1}\n'
+
+    cases = {
+        b'{"id": "x", "st': b"",  # fragment only: the file becomes empty
+        b'{"a": 1}\n42': b'{"a": 1}\n',  # JSON, but not a record
+        b'{"a": 1}\n{"s": "\xc3': b'{"a": 1}\n',  # cut mid UTF-8 character
+        b'{"a": 1}\n' + b'{"big": "' + b"y" * 200_000: b'{"a": 1}\n',  # > one chunk
+    }
+    for content, remains in cases.items():
+        path.write_bytes(content)
+        for old in tmp_path.glob("r.jsonl.torn.*"):
+            old.unlink()
+        sidecar = repair_jsonl_tail(path)
+        assert sidecar is not None and path.read_bytes() == remains
+        assert sidecar.read_bytes() == content[len(remains) :]
+
+    big = b'{"long": "' + b"z" * 200_000 + b'"}'
+    path.write_bytes(b'{"a": 1}\n' + big)  # complete, only the newline is missing
+    assert repair_jsonl_tail(path) is None
+    assert path.read_bytes() == b'{"a": 1}\n' + big + b"\n"
+
+
+async def test_complete_record_without_newline_is_kept(
     tmp_path: Path, echo_bundle: Path, fake_harness: str
 ) -> None:
     out = tmp_path / "out"
     out.mkdir()
-    (out / "results.jsonl").write_text(
-        json.dumps({"id": "a", "status": "ok"}) + '\n{"id": "b", "sta'
-    )
+    (out / "results.jsonl").write_text(json.dumps({"id": "a", "status": "ok"}))
     runner = make_runner(tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness))
     summary = await runner.run([echo_item("a"), echo_item("b")])
     assert summary["skipped"] == {"already_done": 1}
-    lines = (out / "results.jsonl").read_text().splitlines()
-    assert json.loads(lines[-1])["id"] == "b"  # appended on its own line
+    assert [r["id"] for r in parse_every_line(out / "results.jsonl")] == ["a", "b"]
+    assert not list(out.glob("*.torn.*"))
 
 
 async def test_bad_input_duplicates_and_render_errors(

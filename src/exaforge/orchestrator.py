@@ -234,6 +234,13 @@ class Orchestrator:
         if response.success:
             parsed = self.task.parse_response(response.text)
             records = self.task.build_records(item, response.text, parsed)
+            if records:
+                # Per-request data goes on the first record only, so a task
+                # that fans one response out into many records neither
+                # repeats the reasoning nor double-counts its tokens.
+                first = records[0]
+                first.reasoning = first.reasoning or response.reasoning
+                first.usage = first.usage or response.usage
             self.writer.write(records)
             self.checkpoint.mark_done(item.id)
             self._completed += 1

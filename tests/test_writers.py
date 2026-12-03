@@ -83,6 +83,40 @@ class TestJsonlWriter:
         record = json.loads(path.read_text().strip())
         assert "score" in record
 
+    def _write_one(self, tmp_dir: Path, rec: OutputRecord) -> dict:
+        w = self._make_writer(tmp_dir, buffer_size=100)
+        w.write([rec])
+        w.close()
+        path = list((tmp_dir / "out").glob("*.jsonl"))[0]
+        return json.loads(path.read_text().strip())
+
+    def test_record_without_optional_fields_unchanged(self, tmp_dir: Path) -> None:
+        record = self._write_one(tmp_dir, self._make_records(1)[0])
+        assert record == {"id": "item-0", "response": "Response 0", "score": 0.0}
+
+    def test_reasoning_and_usage_written_when_set(self, tmp_dir: Path) -> None:
+        rec = OutputRecord(
+            id="a",
+            response="391",
+            metadata={"k": 1},
+            reasoning="17*23 = 391",
+            usage={"prompt_tokens": 3, "completion_tokens": 9},
+        )
+        assert self._write_one(tmp_dir, rec) == {
+            "id": "a",
+            "response": "391",
+            "reasoning": "17*23 = 391",
+            "usage": {"prompt_tokens": 3, "completion_tokens": 9},
+            "k": 1,
+        }
+
+    def test_task_metadata_wins_on_name_clash(self, tmp_dir: Path) -> None:
+        rec = OutputRecord(
+            id="a", response="x", metadata={"reasoning": "task field"},
+            reasoning="model reasoning",
+        )
+        assert self._write_one(tmp_dir, rec)["reasoning"] == "task field"
+
     def test_rotate_creates_new_file(self, tmp_dir: Path) -> None:
         w = self._make_writer(tmp_dir, buffer_size=100)
         w.write(self._make_records(2))

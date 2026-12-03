@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -19,10 +20,44 @@ from exaforge.config import (
 )
 from exaforge.endpoints import Endpoint, EndpointPool
 from exaforge.orchestrator import Orchestrator
+from exaforge.readers.base import InputItem
+from exaforge.tasks.base import BaseTask
+from exaforge.writers.base import OutputRecord
 
 
 def _chat_ok(content: str = "Generated output") -> dict:
     return {"choices": [{"message": {"content": content}}]}
+
+
+def _chat_reasoning(content: str = "answer") -> dict:
+    """A vLLM response from a reasoning-parser server, with usage."""
+    return {
+        "choices": [{"message": {"content": content, "reasoning": "thinking"}}],
+        "usage": {"prompt_tokens": 7, "completion_tokens": 21, "total_tokens": 28},
+    }
+
+
+class _FanOutTask(BaseTask):
+    """Two records per response, like the Q/A generation example."""
+
+    def prepare_messages(self, item: InputItem) -> list[dict[str, str]]:
+        return [{"role": "user", "content": item.text}]
+
+    def parse_response(self, raw: str) -> dict[str, Any]:
+        return {}
+
+    def build_records(
+        self, item: InputItem, response_text: str, parsed: dict[str, Any]
+    ) -> list[OutputRecord]:
+        return [OutputRecord(id=f"{item.id}_{i}", response="") for i in range(2)]
+
+
+def _records(output_dir: Path) -> list[dict]:
+    return [
+        json.loads(line)
+        for f in sorted(output_dir.glob("*.jsonl"))
+        for line in f.read_text().splitlines()
+    ]
 
 
 def _pool() -> EndpointPool:
@@ -142,6 +177,61 @@ class TestOrchestrator:
                 record = json.loads(line)
                 assert "id" in record
                 assert "response" in record
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_records_carry_reasoning_and_usage(
+        self, tmp_dir: Path, sample_texts: list[Path]
+    ) -> None:
+        respx.post("http://node1:8000/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_chat_reasoning("391"))
+        )
+        cfg = _config(tmp_dir, input_dir=sample_texts[0].parent)
+        await Orchestrator(cfg, _pool()).run()
+
+        records = _records(tmp_dir / "output")
+        assert len(records) == 5
+        for record in records:
+            assert record["response"] == "391"  # the answer only
+            assert record["generated_text"] == "391"
+            assert record["reasoning"] == "thinking"
+            assert record["usage"] == {"prompt_tokens": 7, "completion_tokens": 21}
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_records_unchanged_without_reasoning_or_usage(
+        self, tmp_dir: Path, sample_texts: list[Path]
+    ) -> None:
+        respx.post("http://node1:8000/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_chat_ok("plain"))
+        )
+        cfg = _config(tmp_dir, input_dir=sample_texts[0].parent)
+        await Orchestrator(cfg, _pool()).run()
+
+        for record in _records(tmp_dir / "output"):
+            assert "reasoning" not in record
+            assert "usage" not in record
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_fan_out_attaches_request_data_once(
+        self, tmp_dir: Path, sample_texts: list[Path]
+    ) -> None:
+        respx.post("http://node1:8000/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_chat_reasoning())
+        )
+        cfg = _config(tmp_dir, input_dir=sample_texts[0].parent)
+        orch = Orchestrator(cfg, _pool())
+        orch.task = _FanOutTask()
+        await orch.run()
+
+        records = _records(tmp_dir / "output")
+        assert len(records) == 10
+        firsts = [r for r in records if r["id"].endswith("_0")]
+        seconds = [r for r in records if r["id"].endswith("_1")]
+        assert all(r["usage"]["completion_tokens"] == 21 for r in firsts)
+        assert all(r["reasoning"] == "thinking" for r in firsts)
+        assert not any("usage" in r or "reasoning" in r for r in seconds)
 
     @pytest.mark.asyncio
     @respx.mock

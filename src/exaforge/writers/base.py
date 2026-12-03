@@ -20,11 +20,20 @@ class OutputRecord:
     metadata : dict
         Arbitrary key-value pairs (carried from the input item or
         added during processing).
+    reasoning : str
+        The model's reasoning, when the server returned it apart from the
+        answer.  Optional; written only when non-empty.
+    usage : dict
+        Token counts of the request that produced this record (see
+        :attr:`exaforge.client.ChatResponse.usage`).  Optional; written
+        only when non-empty.
     """
 
     id: str
     response: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    reasoning: str = ""
+    usage: dict[str, int] = field(default_factory=dict)
 
 
 class BaseWriter(ABC):

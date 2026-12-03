@@ -50,6 +50,12 @@ class JsonlWriter(BaseWriter):
                 "id": rec.id,
                 "response": rec.response,
             }
+            # Optional keys appear only when set, so records without them
+            # are unchanged; task metadata still wins on a name clash.
+            if rec.reasoning:
+                entry["reasoning"] = rec.reasoning
+            if rec.usage:
+                entry["usage"] = rec.usage
             entry.update(rec.metadata)
             self._buffer.append(json.dumps(entry, ensure_ascii=False))
 

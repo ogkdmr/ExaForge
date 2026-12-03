@@ -85,7 +85,7 @@ With `fields: {PDB_ID: id}`, both `{PDB_ID}` are filled, while `{entity_id}` and
 
 The agent's final answer is the harness's final message (or its structured output, if it returned one).
 
-- **With `output.schema`**, the answer must be JSON: the whole message, the last fenced code block that parses, or the outermost `{...}`/`[...]` span. It is validated against the schema.
+- **With `output.schema`**, the answer must be JSON: the whole message, the last fenced code block that parses, or the outermost `{...}`/`[...]` span. It is validated against the schema. The JSON must be strict: `NaN`, `Infinity` and numbers that overflow (such as `1e999`), which Python's parser would otherwise accept, are rejected anywhere in the answer, including in structured output and in properties the schema leaves unconstrained.
 - **Without a schema**, the answer text is the result.
 
 Validation uses a small built-in validator, because `jsonschema` is not an ExaForge dependency. It supports `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `anyOf`, `oneOf`, `allOf`, local `$ref` with `$defs`/`definitions`, and ignores annotations (`title`, `description`, `$schema`, `format`, ...). A schema that uses any other keyword is **rejected when the bundle loads**, so validation is never skipped silently.

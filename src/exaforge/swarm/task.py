@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 from abc import ABC, abstractmethod
@@ -259,14 +260,20 @@ class TemplateSwarmTask(SwarmTask):
         return self._pattern.sub(lambda m: values[m.group(0)], self.template)
 
     def validate_result(self, raw: Any, item: dict[str, Any]) -> Validation:
-        if self.schema is None:
-            return Validation.valid(raw)
-        value = raw
         if isinstance(raw, str):
-            try:
+            if self.schema is None:
+                return Validation.valid(raw)
+            try:  # the decoder already refuses NaN and Infinity
                 value = extract_json(raw)
             except ValueError as exc:
                 return Validation.invalid(f"answer is not JSON: {exc}")
+        else:  # structured output from the harness
+            value = raw
+            bad = non_finite_numbers(value)
+            if bad:
+                return Validation.invalid(*(f"{p}: {_NON_FINITE}" for p in bad))
+        if self.schema is None:
+            return Validation.valid(value)
         errors = validate_json_schema(value, self.schema)
         if errors:
             return Validation.invalid(*errors, result=value)
@@ -307,21 +314,68 @@ def load_bundle(bundle_dir: Path) -> SwarmTask:
 _FENCE = re.compile(r"```[A-Za-z0-9_-]*[ \t]*\n(.*?)```", re.DOTALL)
 
 
+_NON_FINITE = "NaN and Infinity are not JSON numbers"
+
+
+class _NonFiniteNumberError(ValueError):
+    pass
+
+
+def _reject_constant(name: str) -> Any:
+    raise _NonFiniteNumberError(f"{name} is not valid JSON ({_NON_FINITE})")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):  # e.g. 1e999
+        raise _NonFiniteNumberError(f"{text} overflows to infinity ({_NON_FINITE})")
+    return value
+
+
+def loads_strict(text: str) -> Any:
+    """``json.loads`` without Python's extensions: ``NaN``, ``Infinity`` and
+    numbers that overflow to infinity raise ``ValueError``."""
+    return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+
+
+def non_finite_numbers(value: Any, path: str = "$") -> list[str]:
+    """Paths of every NaN or infinite float in a decoded value, anywhere in
+    it (including properties no schema constrains)."""
+    if isinstance(value, float):
+        return [] if math.isfinite(value) else [path]
+    if isinstance(value, dict):
+        return [
+            p for k, v in value.items() for p in non_finite_numbers(v, f"{path}.{k}")
+        ]
+    if isinstance(value, list):
+        return [
+            p
+            for i, v in enumerate(value)
+            for p in non_finite_numbers(v, f"{path}[{i}]")
+        ]
+    return []
+
+
 def extract_json(text: str) -> Any:
     """Parse a JSON value from an agent's answer: the whole text, else the
     last fenced code block that parses, else the outermost ``{...}`` or
-    ``[...]`` span."""
+    ``[...]`` span.  Strict JSON: ``NaN`` and ``Infinity`` are refused."""
     stripped = text.strip()
     candidates = [stripped, *reversed(_FENCE.findall(text))]
     for open_, close in (("{", "}"), ("[", "]")):
         start, end = stripped.find(open_), stripped.rfind(close)
         if 0 <= start < end:
             candidates.append(stripped[start : end + 1])
+    non_finite: _NonFiniteNumberError | None = None
     for candidate in candidates:
         try:
-            return json.loads(candidate)
+            return loads_strict(candidate)
+        except _NonFiniteNumberError as exc:
+            non_finite = exc
         except ValueError:
             continue
+    if non_finite is not None:
+        raise ValueError(str(non_finite))
     raise ValueError("no JSON value found")
 
 
@@ -410,8 +464,8 @@ def check_schema_supported(schema: Any, where: str = "#") -> None:
 
 def validate_json_schema(instance: Any, schema: Any) -> list[str]:
     """Validate *instance* against *schema*; return error messages (empty
-    when valid)."""
-    errors: list[str] = []
+    when valid).  NaN and infinite numbers are errors wherever they occur."""
+    errors = [f"{p}: {_NON_FINITE}" for p in non_finite_numbers(instance)]
     _validate(instance, schema, schema, "$", errors)
     return errors[:_MAX_ERRORS]
 

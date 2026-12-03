@@ -329,3 +329,48 @@ def test_echo_helper_bundle(echo_bundle: Path) -> None:
     task = load_bundle(echo_bundle)
     prompt = task.render_prompt(echo_item("a", mode="hang"))
     assert "FAKE_MODE=hang" in prompt and '{"echo": "<word>"}' in prompt
+
+
+class TestNonFiniteNumbers:
+    """Review #4793275765: NaN and Infinity are not JSON and must not pass."""
+
+    SCHEMA = {
+        "type": "object",
+        "properties": {"score": {"type": "number", "minimum": 0, "maximum": 1}},
+    }
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '{"score": NaN}',
+            '{"score": 0.5, "free": Infinity}',
+            '{"score": 0.5, "free": [1, {"deep": -Infinity}]}',
+            '{"score": 1e999}',  # overflows to inf in Python
+            'Answer:\n```json\n{"score": NaN}\n```',
+        ],
+    )
+    def test_decoded_answers(self, tmp_path: Path, text: str) -> None:
+        manifest = {**BASE, "output": {"schema": "schema.json"}}
+        task = load_bundle(bundle(tmp_path, manifest, schema=self.SCHEMA))
+        result = task.validate_result(text, {})
+        assert not result.ok and result.result is None
+        assert task.validate_result('{"score": 0.5}', {}).ok
+
+    def test_structured_output_including_unconstrained_properties(
+        self, tmp_path: Path
+    ) -> None:
+        manifest = {**BASE, "output": {"schema": "schema.json"}}
+        task = load_bundle(bundle(tmp_path, manifest, schema=self.SCHEMA))
+        bad = task.validate_result({"score": 0.5, "free": [1.0, float("nan")]}, {})
+        assert not bad.ok and "$.free[1]" in bad.errors[0]
+        assert not task.validate_result({"score": float("inf")}, {}).ok
+        # Without a schema too: the value would otherwise reach results.jsonl.
+        (tmp_path / "t").mkdir()
+        text_task = load_bundle(bundle(tmp_path / "t", BASE))
+        assert not text_task.validate_result({"x": float("-inf")}, {}).ok
+
+    def test_validator_and_decoder(self) -> None:
+        assert validate_json_schema({"score": float("nan")}, self.SCHEMA)
+        assert validate_json_schema({"other": float("inf")}, self.SCHEMA)
+        with pytest.raises(ValueError, match="NaN"):
+            extract_json('{"score": NaN}')

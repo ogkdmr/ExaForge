@@ -18,7 +18,11 @@ goes back to the same endpoint when it has room (prefix cache).
 An optional live signal from vLLM ``/metrics`` (``vllm:kv_cache_usage_perc``
 and ``vllm:num_preemptions_total``) pauses admissions to an endpoint whose
 usage is above ``max_kv_usage`` or which preempted since the last sample.
-It only ever restricts admission; the static model is the budget.
+It only ever restricts admission; the static model is the budget.  A pause
+lasts only while fresh samples keep reporting pressure: when an endpoint's
+signal is unavailable the pause is lifted and the static model applies.
+Waiting agents re-check at least every ``recheck_s`` and a wait longer
+than ``stall_warning_s`` is logged with what blocks it.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -210,6 +215,8 @@ class SwarmEndpoint:
     peak_reserved_bytes: int = 0
     live: KVSample | None = None
     pressured: bool = False
+    #: The last metrics sample failed (pause lifted, static model applies).
+    signal_lost: bool = False
     max_live_usage: float | None = None
     first_preemptions: float | None = None
 
@@ -245,6 +252,12 @@ class Scheduler:
         scheduler is entered (``async with scheduler:``).
     max_kv_usage : float
         Live usage at or above which an endpoint takes no new agents.
+    recheck_s : float
+        Longest a waiting agent sleeps before re-checking admission (it is
+        also woken by every release and metrics refresh).
+    stall_warning_s : float
+        Log a warning, naming what blocks it, each time an agent has waited
+        this much longer for admission.
     """
 
     def __init__(
@@ -254,6 +267,8 @@ class Scheduler:
         metrics: MetricsSource | None = None,
         metrics_interval_s: float = 10.0,
         max_kv_usage: float = 0.9,
+        recheck_s: float = 30.0,
+        stall_warning_s: float = 600.0,
     ) -> None:
         if not endpoints:
             raise ValueError("Scheduler needs at least one endpoint")
@@ -261,7 +276,10 @@ class Scheduler:
         self.metrics = metrics
         self.metrics_interval_s = metrics_interval_s
         self.max_kv_usage = max_kv_usage
+        self.recheck_s = recheck_s
+        self.stall_warning_s = stall_warning_s
         self.waiting = 0
+        self.longest_wait_s = 0.0
         self._order = {id(ep): i for i, ep in enumerate(self.endpoints)}
         self._affinity: dict[str, SwarmEndpoint] = {}
         self._changed = asyncio.Event()
@@ -320,6 +338,8 @@ class Scheduler:
         Raises :class:`AdmissionError` if no healthy endpoint could ever
         hold it (its demand exceeds every budget).
         """
+        started: float | None = None
+        next_warning = self.stall_warning_s
         while True:
             lease = self.try_acquire(agent_id, context_tokens)
             if lease is not None:
@@ -332,12 +352,46 @@ class Scheduler:
                     f"agent {agent_id!r} (expected context {context_tokens} tokens) "
                     "fits on no healthy endpoint's KV budget"
                 )
+            if started is None:
+                started = time.monotonic()
             changed = self._changed
             self.waiting += 1
             try:
-                await changed.wait()
+                # Bounded: a missed wake-up can delay admission, never stop it.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(changed.wait(), self.recheck_s)
             finally:
                 self.waiting -= 1
+            waited = time.monotonic() - started
+            self.longest_wait_s = max(self.longest_wait_s, waited)
+            if waited >= next_warning:
+                logger.warning(
+                    "agent %s has waited %.0fs for admission: %s",
+                    agent_id,
+                    waited,
+                    self._blockers(context_tokens),
+                )
+                next_warning += self.stall_warning_s
+
+    def _blockers(self, context_tokens: int | None) -> str:
+        """Why no endpoint admits an agent now, for the stall warning."""
+        parts = []
+        for ep in self.endpoints:
+            if not ep.healthy:
+                why = "unhealthy"
+            elif ep.pressured:
+                usage = ep.live.kv_cache_usage if ep.live else None
+                why = f"paused by the live KV signal (kv usage {usage})"
+            else:
+                demand = self.demand_bytes(ep, context_tokens)
+                why = (
+                    f"KV budget full ({ep.active} agent(s) hold {ep.reserved_bytes} "
+                    f"of {ep.capacity.budget_bytes} bytes; one more needs {demand})"
+                    if ep.capacity is not None
+                    else f"{ep.active} agent(s) active"
+                )
+            parts.append(f"{ep.url}: {why}")
+        return "; ".join(parts)
 
     def release(self, lease: Lease) -> None:
         """Return a lease's KV reservation (idempotent)."""
@@ -374,7 +428,20 @@ class Scheduler:
         samples = await asyncio.gather(*(self._sample(ep) for ep in self.endpoints))
         for ep, sample in zip(self.endpoints, samples, strict=True):
             if sample is None:
+                # No signal, no pause: never hold agents on a stale reading.
+                if not ep.signal_lost:
+                    logger.warning(
+                        "live KV signal from %s is unavailable; using the static "
+                        "capacity model%s",
+                        ep.url,
+                        " and resuming admissions" if ep.pressured else "",
+                    )
+                ep.signal_lost = True
+                ep.pressured = False
                 continue
+            if ep.signal_lost:
+                logger.info("live KV signal from %s is back", ep.url)
+                ep.signal_lost = False
             prev, ep.live = ep.live, sample
             usage, preempt = sample.kv_cache_usage, sample.num_preemptions_total
             if usage is not None:
@@ -398,14 +465,24 @@ class Scheduler:
             ep.pressured = high or preempted
         self._notify()
 
+    async def _refresh_safely(self) -> None:
+        """Refresh, but never let an error leave stale pauses behind."""
+        try:
+            await self.refresh_metrics()
+        except Exception:
+            logger.exception("KV metrics refresh failed; lifting live pauses")
+            for ep in self.endpoints:
+                ep.pressured = False
+            self._notify()
+
     async def _metrics_loop(self) -> None:
         while True:
             await asyncio.sleep(self.metrics_interval_s)
-            await self.refresh_metrics()
+            await self._refresh_safely()
 
     async def __aenter__(self) -> Scheduler:
         if self.metrics is not None and self._metrics_task is None:
-            await self.refresh_metrics()
+            await self._refresh_safely()
             self._metrics_task = asyncio.create_task(self._metrics_loop())
         return self
 
@@ -448,4 +525,8 @@ class Scheduler:
                         ep.live.num_preemptions_total - ep.first_preemptions
                     )
             rows.append(row)
-        return {"endpoints": rows, "waiting": self.waiting}
+        return {
+            "endpoints": rows,
+            "waiting": self.waiting,
+            "longest_wait_s": round(self.longest_wait_s, 3),
+        }

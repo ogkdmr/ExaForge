@@ -279,10 +279,11 @@ Ergo-Aurora-Deploy branch `chat-features` until it merges: until then add
 `,ERGO_PLUGIN=/home/ogokdemir/ergo-chat/plugin` to `-v`.
 
 `scripts/vllm_probe.py smoke URL MODEL` checks tool calls, streaming and not.
-Add `--expect-reasoning` for models that always reason: the answer must come
-back in `content`, the reasoning in its own field (`reasoning_content` or
-`reasoning`), and no control-token text may leak into either. `bench` measures
-throughput under concurrency.
+Add `--expect-reasoning` for models that always reason: `content` must be exactly
+the known answer (`391`, up to whitespace and one trailing period), the reasoning
+must come back in its own field (`reasoning_content` or `reasoning`), and no
+control-token text may appear in any response, tool-call names and arguments
+included. `bench` measures throughput under concurrency.
 
 ## CLI reference
 

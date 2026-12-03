@@ -199,6 +199,21 @@ class TestSmoke:
         leak = _line(r.stdout, "tool calls, no control-token text: FAIL")
         assert "<ctrl3>Paris" in leak
 
+    @pytest.mark.parametrize(
+        ("content", "ok"),
+        [("391", True), (" 391\n", True), ("391.", True), ("1391", False),
+         ("3910", False), ("391..", False), ("The answer is 391", False)],
+    )
+    def test_answer_must_match_exactly(
+        self, server: _Server, content: str, ok: bool
+    ) -> None:
+        reply = {**ERGO, "plain": {"content": content, "reasoning": "17*23 = 391."}}
+        r = _smoke(server, reply, "--expect-reasoning")
+        assert r.returncode == (0 if ok else 1), r.stdout
+        verdict = "PASS" if ok else "FAIL"
+        assert verdict in _line(r.stdout, "non-streaming reasoning:")
+        assert verdict in _line(r.stdout, "streaming reasoning:")
+
     def test_max_tokens_flag_overrides_default(self, server: _Server) -> None:
         r = _smoke(server, ERGO, "--expect-reasoning", "--max-tokens", "4096")
         assert r.returncode == 0, r.stdout + r.stderr

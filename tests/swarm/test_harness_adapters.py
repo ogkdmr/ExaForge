@@ -1,0 +1,387 @@
+"""Harness adapters: command and environment construction, result parsing,
+health checks.  No harness binary or network is used, except the fake."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+import tomllib
+
+from exaforge.swarm.harness import (
+    HARNESSES,
+    AgentTask,
+    ClaudeCodeAdapter,
+    CodexAdapter,
+    EndpointRef,
+    OpenClaudeAdapter,
+    get_harness,
+)
+from exaforge.swarm.harness.base import add_no_proxy, scrubbed_env
+
+EP = EndpointRef("http://x1000c0s0b0n0.hsn.cm.aurora.alcf.anl.gov:8000", "ergo")
+TASK = AgentTask("item-1", "Do the thing.\nWith {braces} intact.", ("Bash", "Read"))
+
+
+@pytest.fixture(autouse=True)
+def hostile_parent_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The environment on an Aurora login shell inside a Claude Code session:
+    an Argo proxy for OpenAI, a real Anthropic token, nested-session vars,
+    and the facility proxy."""
+    for key, value in {
+        "OPENAI_BASE_URL": "http://argo-proxy.local:44497/v1",
+        "OPENAI_MODEL": "argo-gpt",
+        "OPENAI_API_KEY": "argo-secret",
+        "CLAUDE_CODE_USE_OPENAI": "1",
+        "ANTHROPIC_AUTH_TOKEN": "real-anthropic-secret",
+        "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+        "ANTHROPIC_MODEL": "some-claude",
+        "CLAUDECODE": "1",
+        "CLAUDE_CONFIG_DIR": "/home/user/.claude",
+        "CODEX_HOME": "/home/user/.codex",
+        "HTTPS_PROXY": "http://proxy.alcf.anl.gov:3128",
+        "no_proxy": "localhost,127.0.0.1",
+        "HOME": "/home/user",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+
+
+def assert_no_secret_leaks(env: dict[str, str]) -> None:
+    assert "real-anthropic-secret" not in env.values()
+    assert "argo-secret" not in env.values()
+    assert "ANTHROPIC_AUTH_TOKEN" not in env
+    assert "CLAUDECODE" not in env
+    assert env.get("OPENAI_BASE_URL", "").startswith("http://argo") is False
+
+
+def assert_proxy_exempt(env: dict[str, str]) -> None:
+    for key in ("no_proxy", "NO_PROXY"):
+        assert EP.host in env[key].split(",")
+    assert env["no_proxy"].startswith("localhost,127.0.0.1,")
+    assert env["HTTPS_PROXY"] == "http://proxy.alcf.anl.gov:3128"  # tools still use it
+
+
+class TestEnvHelpers:
+    def test_scrub_removes_harness_prefixes_only(self) -> None:
+        env = scrubbed_env(
+            {
+                "OPENAI_X": "1",
+                "ANTHROPIC_Y": "2",
+                "CLAUDE_CODE_Z": "3",
+                "CLAUDECODE": "1",
+                "CODEX_HOME": "h",
+                "PATH": "/bin",
+            }
+        )
+        assert env == {"PATH": "/bin"}
+
+    def test_add_no_proxy_is_idempotent(self) -> None:
+        env = {"no_proxy": "a,b"}
+        add_no_proxy(env, "c")
+        add_no_proxy(env, "c")
+        assert env["no_proxy"] == "a,b,c" and env["NO_PROXY"] == "c"
+
+
+class TestOpenClaude:
+    def test_verified_invocation(self, tmp_path: Path) -> None:
+        cmd = OpenClaudeAdapter().build_command(TASK, EP, tmp_path)
+        assert cmd.argv[:2] == ["openclaude", "-p"]
+        for flag in ("--bare", "--no-session-persistence"):
+            assert flag in cmd.argv
+        assert cmd.argv[cmd.argv.index("--output-format") + 1] == "json"
+        assert cmd.argv[cmd.argv.index("--permission-mode") + 1] == "bypassPermissions"
+        # --tools is variadic: it must be last, and the prompt goes on stdin.
+        assert cmd.argv[-2:] == ["--tools", "Bash,Read"]
+        assert TASK.prompt not in cmd.argv
+        assert cmd.stdin_path is not None and cmd.stdin_path.read_text() == TASK.prompt
+
+    def test_env_overrides_argo_proxy(self, tmp_path: Path) -> None:
+        env = OpenClaudeAdapter().build_command(TASK, EP, tmp_path).env
+        assert env["CLAUDE_CODE_USE_OPENAI"] == "1"
+        assert env["OPENAI_BASE_URL"] == f"{EP.url}/v1"
+        assert env["OPENAI_MODEL"] == "ergo"
+        assert env["OPENAI_API_KEY"] == "dummy"
+        assert not any(k.startswith("ANTHROPIC_") for k in env)
+        assert env["HOME"] == str(tmp_path / "home") and (tmp_path / "home").is_dir()
+        assert_no_secret_leaks(env)
+        assert_proxy_exempt(env)
+
+    def test_json_schema_and_no_tools(self, tmp_path: Path) -> None:
+        task = AgentTask("i", "p", (), {"type": "object"})
+        argv = OpenClaudeAdapter().build_command(task, EP, tmp_path).argv
+        assert json.loads(argv[argv.index("--json-schema") + 1]) == {"type": "object"}
+        assert argv[-2:] == ["--tools", ""]
+
+    def test_bare_tool_warning(self) -> None:
+        assert OpenClaudeAdapter().check_tools(["Bash", "Read"]) == []
+        (warning,) = OpenClaudeAdapter().check_tools(["Bash", "WebFetch"])
+        assert "WebFetch" in warning
+        assert OpenClaudeAdapter(bare=False).check_tools(["WebFetch"]) == []
+
+
+class TestClaudeCode:
+    def test_command(self, tmp_path: Path) -> None:
+        argv = ClaudeCodeAdapter().build_command(TASK, EP, tmp_path).argv
+        assert argv[:2] == ["claude", "-p"]
+        assert argv[argv.index("--output-format") + 1] == "json"
+        assert argv[argv.index("--model") + 1] == "ergo"
+        assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+        assert argv[argv.index("--allowedTools") + 1] == "Bash,Read"
+        assert "--no-session-persistence" in argv
+        assert "--bare" not in argv  # --bare would drop tools outside Bash/Edit/Read
+        assert argv[-2:] == ["--tools", "Bash,Read"]
+        assert TASK.prompt not in argv
+
+    def test_env(self, tmp_path: Path) -> None:
+        env = ClaudeCodeAdapter().build_command(TASK, EP, tmp_path).env
+        assert env["ANTHROPIC_BASE_URL"] == EP.url  # the CLI appends /v1/messages
+        assert env["ANTHROPIC_API_KEY"] == "dummy"
+        for var in (
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+        ):
+            assert env[var] == "ergo", var
+        for var in (
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_TELEMETRY",
+            "DISABLE_AUTOUPDATER",
+            "DISABLE_ERROR_REPORTING",
+            "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
+        ):
+            assert env[var] == "1", var
+        assert env["ENABLE_TOOL_SEARCH"] == "false"
+        home = tmp_path / "home"
+        assert env["HOME"] == str(home) and home.is_dir()
+        assert env["CLAUDE_CONFIG_DIR"] == str(home / ".claude")
+        assert "CLAUDE_CODE_USE_OPENAI" not in env
+        assert_no_secret_leaks(env)
+        assert_proxy_exempt(env)
+
+    def test_no_tools_means_empty_allowlist(self, tmp_path: Path) -> None:
+        argv = ClaudeCodeAdapter().build_command(AgentTask("i", "p"), EP, tmp_path).argv
+        assert "--allowedTools" not in argv and argv[-2:] == ["--tools", ""]
+
+    def test_options(self, tmp_path: Path) -> None:
+        adapter = get_harness(
+            "claude_code",
+            "/opt/claude",
+            permission_mode="bypassPermissions",
+            bare=True,
+            extra_args=["--effort", "low"],
+        )
+        argv = adapter.build_command(TASK, EP, tmp_path).argv
+        assert argv[0] == "/opt/claude" and "--bare" in argv
+        assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
+        assert argv.index("--effort") < argv.index("--tools")
+        assert adapter.check_tools(["Bash", "Grep"]) and not adapter.check_tools(
+            ["Bash"]
+        )
+
+
+class TestCodex:
+    def test_config_toml(self, tmp_path: Path) -> None:
+        cmd = CodexAdapter().build_command(TASK, EP, tmp_path)
+        home = Path(cmd.env["CODEX_HOME"])
+        assert home == tmp_path / "codex_home"
+        config = tomllib.loads((home / "config.toml").read_text())
+        assert config["model"] == "ergo"
+        assert config["model_provider"] == "exaforge"
+        assert config["approval_policy"] == "never"
+        assert config["sandbox_mode"] == "workspace-write"
+        assert config["sandbox_workspace_write"] == {"network_access": True}
+        provider = config["model_providers"]["exaforge"]
+        assert provider["base_url"] == f"{EP.url}/v1"
+        assert provider["wire_api"] == "responses"
+        assert cmd.env[provider["env_key"]] == "dummy"
+
+    def test_command_and_env(self, tmp_path: Path) -> None:
+        cmd = CodexAdapter().build_command(TASK, EP, tmp_path)
+        assert cmd.argv[:3] == ["codex", "exec", "--json"]
+        assert "--skip-git-repo-check" in cmd.argv
+        assert cmd.argv[cmd.argv.index("--output-last-message") + 1] == str(
+            tmp_path / "last_message.txt"
+        )
+        assert cmd.argv[-1] == "-"  # prompt from stdin
+        assert cmd.stdin_path is not None and cmd.stdin_path.read_text() == TASK.prompt
+        assert not any(k.startswith("OPENAI_") for k in cmd.env)
+        assert (
+            cmd.env["HOME"] == "/home/user"
+        )  # CODEX_HOME isolates Codex, not the tools
+        assert_no_secret_leaks(cmd.env)
+        assert_proxy_exempt(cmd.env)
+
+    def test_schema_file_and_danger_mode(self, tmp_path: Path) -> None:
+        task = AgentTask("i", "p", (), {"type": "object"})
+        cmd = CodexAdapter(sandbox="danger-full-access").build_command(
+            task, EP, tmp_path
+        )
+        schema_path = Path(cmd.argv[cmd.argv.index("--output-schema") + 1])
+        assert json.loads(schema_path.read_text()) == {"type": "object"}
+        config = tomllib.loads((tmp_path / "codex_home" / "config.toml").read_text())
+        assert config["sandbox_mode"] == "danger-full-access"
+        assert "sandbox_workspace_write" not in config
+
+    def test_bad_sandbox(self) -> None:
+        with pytest.raises(ValueError):
+            CodexAdapter(sandbox="yolo")
+
+    def test_tools_not_applied_warning(self) -> None:
+        assert CodexAdapter().check_tools([]) == []
+        assert "not applied" in CodexAdapter().check_tools(["Bash"])[0]
+
+
+def _claude_envelope(**overrides: object) -> str:
+    env = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": "done",
+        "num_turns": 2,
+        "session_id": "s",
+        "total_cost_usd": 0.0,
+        "usage": {
+            "input_tokens": 100,
+            "cache_creation_input_tokens": 5,
+            "cache_read_input_tokens": 50,
+            "output_tokens": 20,
+        },
+        "permission_denials": [{"tool_name": "Write"}],
+    }
+    env.update(overrides)
+    return json.dumps(env)
+
+
+class TestClaudeStyleParsing:
+    @pytest.mark.parametrize("adapter", [OpenClaudeAdapter(), ClaudeCodeAdapter()])
+    def test_success(self, adapter: OpenClaudeAdapter, tmp_path: Path) -> None:
+        result = adapter.parse_result(
+            0, "banner\n" + _claude_envelope() + "\n", "", tmp_path
+        )
+        assert result.ok and not result.malformed
+        assert result.answer == "done" and result.num_turns == 2
+        assert result.usage is not None
+        assert (result.usage.input_tokens, result.usage.output_tokens) == (155, 20)
+        assert (
+            result.meta["session_id"] == "s" and result.meta["permission_denials"] == 1
+        )
+
+    def test_is_error(self, tmp_path: Path) -> None:
+        out = _claude_envelope(
+            is_error=True, subtype="success", result="API Error: 404"
+        )
+        result = OpenClaudeAdapter().parse_result(1, out, "", tmp_path)
+        assert (
+            not result.ok and not result.malformed and "API Error: 404" in result.error
+        )
+
+    def test_error_subtype(self, tmp_path: Path) -> None:
+        result = ClaudeCodeAdapter().parse_result(
+            0, _claude_envelope(subtype="error_max_turns"), "", tmp_path
+        )
+        assert not result.ok
+
+    def test_zero_usage_is_unknown(self, tmp_path: Path) -> None:
+        out = _claude_envelope(usage={"input_tokens": 0, "output_tokens": 0})
+        assert OpenClaudeAdapter().parse_result(0, out, "", tmp_path).usage is None
+
+    def test_structured_output(self, tmp_path: Path) -> None:
+        out = _claude_envelope(structured_output={"a": 1})
+        assert ClaudeCodeAdapter().parse_result(0, out, "", tmp_path).structured == {
+            "a": 1
+        }
+
+    def test_pretty_printed(self, tmp_path: Path) -> None:
+        out = json.dumps(json.loads(_claude_envelope()), indent=2)
+        assert ClaudeCodeAdapter().parse_result(0, out, "", tmp_path).ok
+
+    @pytest.mark.parametrize(
+        "stdout", ["", "garbage {not json", '{"type": "assistant"}']
+    )
+    def test_malformed(self, stdout: str, tmp_path: Path) -> None:
+        result = OpenClaudeAdapter().parse_result(0, stdout, "boom on stderr", tmp_path)
+        assert result.malformed and not result.ok and "boom on stderr" in result.error
+
+
+class TestCodexParsing:
+    def _events(self, *events: dict) -> str:
+        return "\n".join(json.dumps(e) for e in events) + "\n"
+
+    def test_success_prefers_last_message_file(self, tmp_path: Path) -> None:
+        (tmp_path / "last_message.txt").write_text("final from file")
+        out = self._events(
+            {"type": "thread.started", "thread_id": "t1"},
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": "from events"},
+            },
+            {
+                "type": "turn.completed",
+                "usage": {
+                    "input_tokens": 10,
+                    "cached_input_tokens": 8,
+                    "output_tokens": 3,
+                },
+            },
+        )
+        result = CodexAdapter().parse_result(0, out, "", tmp_path)
+        assert result.ok and result.answer == "final from file"
+        assert result.usage is not None and result.usage.total == 13
+        assert result.meta["thread_id"] == "t1"
+
+    def test_falls_back_to_agent_message(self, tmp_path: Path) -> None:
+        out = self._events(
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": "from events"},
+            }
+        )
+        result = CodexAdapter().parse_result(0, out, "", tmp_path)
+        assert result.ok and result.answer == "from events" and result.usage is None
+
+    def test_turn_failed(self, tmp_path: Path) -> None:
+        out = self._events(
+            {"type": "turn.failed", "error": {"message": "stream error"}}
+        )
+        result = CodexAdapter().parse_result(1, out, "", tmp_path)
+        assert not result.ok and "stream error" in result.error
+
+    def test_malformed(self, tmp_path: Path) -> None:
+        result = CodexAdapter().parse_result(
+            2, "Error: unknown flag\n", "usage...", tmp_path
+        )
+        assert result.malformed
+
+
+class TestHealthcheck:
+    def test_missing_binary_is_reported_clearly(self) -> None:
+        report = CodexAdapter("definitely-not-a-codex-binary").healthcheck()
+        assert not report.ok
+        assert "not found on PATH" in report.message and "unverified" in report.message
+        assert "npm install -g @openai/codex" in report.message
+
+    def test_fake_binary(self, fake_harness: str) -> None:
+        report = OpenClaudeAdapter(fake_harness).healthcheck()
+        assert report.ok and report.version == "fake-harness 0.0.1"
+        assert report.binary == fake_harness
+
+    def test_failing_version(self, tmp_path: Path) -> None:
+        bad = tmp_path / "bad"
+        bad.write_text(f"#!/bin/sh\nexec {sys.executable} -c 'raise SystemExit(5)'\n")
+        bad.chmod(0o755)
+        report = ClaudeCodeAdapter(str(bad)).healthcheck()
+        assert not report.ok and "exited 5" in report.message
+
+
+def test_registry() -> None:
+    assert set(HARNESSES) == {"openclaude", "claude_code", "codex"}
+    with pytest.raises(ValueError, match="Unknown harness"):
+        get_harness("pi")
+    with pytest.raises(TypeError, match="harness_options"):
+        get_harness("openclaude", nonsense=1)

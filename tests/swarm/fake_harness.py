@@ -1,0 +1,182 @@
+"""A fake headless harness for the swarm tests (no model, no network).
+
+Mimics the output of the real CLIs: called as ``<fake> exec ... -`` it
+prints Codex-style JSONL events and writes ``--output-last-message``;
+otherwise it prints one Claude-style ``{"type": "result", ...}`` object.
+``--version`` prints a version line.
+
+Behaviour comes from the prompt (stdin): ``FAKE_MODE=<mode>`` with mode
+one of ``ok`` (default), ``sleep`` (``FAKE_SLEEP=<seconds>`` first),
+``hang``, ``crash``, ``malformed``, ``is_error``, ``invalid``, ``flaky``
+(crash on the first call for this prompt; needs ``$FAKE_HARNESS_STATE``),
+``orphan`` (leave a same-group child and a setsid child behind, then
+answer) and ``big_usage``.  ``hang`` and ``orphan`` write their
+children's PIDs to ``fake_pids.txt`` in the working directory.
+
+The answer: for a prompt with ``Item: X`` and ``Word: Y`` lines (the toy
+example) the correct toy JSON; for ``ECHO=<w>`` the JSON ``{"echo": "<w>"}``.
+Every call writes ``fake_invocation.json`` (argv and the harness-related
+environment) to the working directory, and appends start/end lines to
+``$FAKE_HARNESS_LOG`` if set.
+"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+ENV_KEYS = (
+    "OPENAI_",
+    "ANTHROPIC_",
+    "CLAUDE",
+    "CODEX_",
+    "EXAFORGE_",
+    "DISABLE_",
+    "ENABLE_",
+    "HOME",
+    "no_proxy",
+    "NO_PROXY",
+)
+
+
+def log(event):
+    path = os.environ.get("FAKE_HARNESS_LOG")
+    if path:
+        with open(path, "a") as fh:
+            fh.write(f"{event} {time.time():.6f} {os.getpid()}\n")
+
+
+def answer_for(prompt):
+    item, word = (
+        re.search(r"^Item: (\S+)", prompt, re.M),
+        re.search(r"^Word: (\S+)", prompt, re.M),
+    )
+    if item and word:
+        w = word.group(1)
+        return {"id": item.group(1), "word": w, "reversed": w[::-1], "length": len(w)}
+    echo = re.search(r"ECHO=(\S+)", prompt)
+    return {"echo": echo.group(1) if echo else ""}
+
+
+def sleeper(new_session):
+    return subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(600)"],
+        start_new_session=new_session,
+    ).pid
+
+
+def emit(argv, text, usage, is_error=False, exit_code=0):
+    if len(argv) > 1 and argv[1] == "exec":
+        out = argv[argv.index("--output-last-message") + 1]
+        print(json.dumps({"type": "thread.started", "thread_id": "fake-thread"}))
+        print(json.dumps({"type": "turn.started"}))
+        if is_error:
+            print(json.dumps({"type": "turn.failed", "error": {"message": text}}))
+        else:
+            print(
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {"id": "item_0", "type": "agent_message", "text": text},
+                    }
+                )
+            )
+            with open(out, "w") as fh:
+                fh.write(text)
+            print(
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "usage": {
+                            "input_tokens": usage[0],
+                            "cached_input_tokens": 0,
+                            "output_tokens": usage[1],
+                        },
+                    }
+                )
+            )
+    else:
+        print("some banner line that is not JSON")
+        print(
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": is_error,
+                    "result": text,
+                    "num_turns": 2,
+                    "session_id": "fake-session",
+                    "usage": {
+                        "input_tokens": usage[0],
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": usage[1],
+                    },
+                }
+            )
+        )
+    sys.stdout.flush()
+    sys.exit(exit_code)
+
+
+def main():
+    argv = sys.argv
+    if "--version" in argv:
+        print("fake-harness 0.0.1")
+        return
+    prompt = sys.stdin.read()
+    log("start")
+    with open("fake_invocation.json", "w") as fh:
+        json.dump(
+            {
+                "argv": argv,
+                "cwd": os.getcwd(),
+                "prompt": prompt,
+                "env": {k: v for k, v in os.environ.items() if k.startswith(ENV_KEYS)},
+            },
+            fh,
+        )
+    mode = (re.search(r"FAKE_MODE=(\w+)", prompt) or [None, "ok"])[1]
+    answer = json.dumps(answer_for(prompt))
+    usage = (1200, 34)
+    try:
+        if mode == "sleep":
+            time.sleep(float(re.search(r"FAKE_SLEEP=([\d.]+)", prompt).group(1)))
+        elif mode == "hang":
+            pids = [sleeper(False), sleeper(True)]
+            with open("fake_pids.txt", "w") as fh:
+                fh.write(" ".join(map(str, pids)))
+            time.sleep(600)
+        elif mode == "crash":
+            sys.stderr.write("fake harness: simulated crash\n")
+            sys.exit(3)
+        elif mode == "malformed":
+            print("this is {not json")
+            return
+        elif mode == "is_error":
+            emit(argv, "API Error: 500 simulated", usage, is_error=True, exit_code=1)
+        elif mode == "invalid":
+            answer = json.dumps({"unexpected": True})
+        elif mode == "flaky":
+            state = os.environ["FAKE_HARNESS_STATE"]
+            marker = os.path.join(state, hashlib.sha1(prompt.encode()).hexdigest())
+            if not os.path.exists(marker):
+                open(marker, "w").close()
+                sys.stderr.write("fake harness: first call fails\n")
+                sys.exit(4)
+        elif mode == "orphan":
+            pids = [sleeper(False), sleeper(True)]
+            with open("fake_pids.txt", "w") as fh:
+                fh.write(" ".join(map(str, pids)))
+        elif mode == "big_usage":
+            usage = (900_000, 200_000)
+        emit(argv, answer, usage)
+    finally:
+        log("end")
+
+
+if __name__ == "__main__":
+    main()

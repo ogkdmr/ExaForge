@@ -339,7 +339,7 @@ preset, `ENV_FILE`, in `scripts/presets/` (default `gpt-oss.env`):
 |---|---|
 | `MODEL_DIR`, `SERVED_MODEL_NAME` | Weights, and the model name clients send |
 | `INSTANCES_PER_NODE`, `TILES_PER_INSTANCE` | Layout: instance *k* gets tiles *kT* to *kT+T-1* and port `PORT_START`+*k* (default 8000) |
-| `VLLM_ARGS` | The rest of `vllm serve`, including TP/PP (no argument may contain spaces) |
+| `VLLM_ARGS` | The rest of `vllm serve`; its TP x PP x DP must equal `TILES_PER_INSTANCE` (no argument may contain spaces) |
 | `NUMA` (`socket0`/`none`), `PREWARM` (`harmony`/`none`) | As the Aegis fields of the same name |
 | `SMOKE_ARGS`, `HEALTH_TIMEOUT`, `FRAMEWORKS_MODULE` | Probe flags, startup wait, software stack |
 | `SPIKE_TAG` | Run directory `local_runs/spike_<tag>_<jobid>/` (`c16` for gpt-oss, `ergo`) |
@@ -359,10 +359,11 @@ Ergo-Aurora-Deploy branch `chat-features` until it merges: until then add
 `,ERGO_PLUGIN=/home/ogokdemir/ergo-chat/plugin` to `-v`.
 
 `scripts/vllm_probe.py smoke URL MODEL` checks tool calls, streaming and not.
-Add `--expect-reasoning` for models that always reason: the answer must come
-back in `content`, the reasoning in its own field (`reasoning_content` or
-`reasoning`), and no control-token text may leak into either. `bench` measures
-throughput under concurrency.
+Add `--expect-reasoning` for models that always reason: `content` must be exactly
+the known answer (`391`, up to whitespace and one trailing period), the reasoning
+must come back in its own field (`reasoning_content` or `reasoning`), and no
+control-token text may appear in any response, tool-call names and arguments
+included. `bench` measures throughput under concurrency.
 
 ## CLI reference
 

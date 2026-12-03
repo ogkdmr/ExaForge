@@ -10,11 +10,12 @@ Stdlib only so it runs in any environment.
 ``smoke`` checks that streaming and non-streaming chat completions return a
 well-formed tool call.  With ``--expect-reasoning`` (for models that always
 reason, served with a reasoning parser, e.g. Ergo) it also asks a question
-with a known answer, streaming and not, and requires the answer in
-``content`` and non-empty reasoning in its own field (``reasoning_content``
-or ``reasoning``), never mixed, with no control-token text (``<ctrl...>``
-etc.) leaking into any response.  The reasoning counts against max_tokens,
-so this mode defaults to --max-tokens 2048.
+with a known answer, streaming and not.  It requires ``content`` to be exactly
+the answer (``391``, ignoring surrounding whitespace, with at most one
+trailing period), non-empty reasoning in its own field (``reasoning_content``
+or ``reasoning``), never mixed, and no control-token text (``<ctrl...>``
+etc.) in any response.  The reasoning counts against max_tokens, so this
+mode defaults to --max-tokens 2048.
 
 ``bench`` runs closed-loop concurrent requests at each concurrency level and
 reports completion tokens/s and latency percentiles, using prompts of roughly
@@ -52,6 +53,8 @@ TOOLS = [
 # SentencePiece CONTROL pieces, and <|...|>-style special tokens.
 CONTROL_MARKERS = ("<ctrl", "<eos>", "<bos>", "<|")
 REASONING_PROMPT = "What is 17*23? Reply with just the number."
+# The prompt asks for just the number: content must be exactly this after
+# stripping whitespace, optionally with one trailing period ("391.").
 REASONING_ANSWER = "391"
 
 
@@ -101,7 +104,11 @@ def smoke(
         json.loads(calls[0]["function"]["arguments"])
     print(f"non-streaming tool call: {'PASS' if good else 'FAIL'}  {calls[:1]}")
     ok &= good
-    seen = [msg.get("content"), _reasoning(msg)]  # every text a client sees
+    # Every text a client sees, tool-call names and arguments included.
+    seen = [msg.get("content"), _reasoning(msg)]
+    for call in calls:
+        fn = call.get("function") or {}
+        seen += [fn.get("name"), fn.get("arguments")]
 
     names, args, content, reasoning = [], "", "", ""
     for choice in _stream(url, base):
@@ -118,12 +125,14 @@ def smoke(
         json.loads(args)
     print(f"streaming tool call:     {'PASS' if good else 'FAIL'}  name={names} args={args!r}")
     ok &= good
-    seen += [content, reasoning]
+    seen += [content, reasoning, args, *names]
 
     if expect_reasoning:
         ok &= _check_reasoning(url, model, max_tokens)
-        good = not _leaks(*seen)
-        print(f"tool calls, no control-token text: {'PASS' if good else 'FAIL'}")
+        leaked = [t for t in seen if _leaks(t)]
+        verdict = f"FAIL  {leaked[0][:80]!r}" if leaked else "PASS"
+        print(f"tool calls, no control-token text: {verdict}")
+        good = not leaked
         ok &= good
     return 0 if ok else 1
 
@@ -154,7 +163,7 @@ def _check_reasoning(url: str, model: str, max_tokens: int) -> bool:
 def _report(label: str, content: str, reasoning: str, finish: str | None) -> bool:
     good = (
         bool(reasoning.strip())
-        and REASONING_ANSWER in content
+        and content.strip() in (REASONING_ANSWER, REASONING_ANSWER + ".")
         and reasoning.strip() not in content
         and not _leaks(content, reasoning)
     )

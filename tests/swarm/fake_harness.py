@@ -15,6 +15,8 @@ children's PIDs to ``fake_pids.txt`` in the working directory.
 
 The answer: for a prompt with ``Item: X`` and ``Word: Y`` lines (the toy
 example) the correct toy JSON; for ``ECHO=<w>`` the JSON ``{"echo": "<w>"}``.
+Like the real CLIs it fails without a usable ``HOME`` directory, and in
+``exec`` mode without ``$CODEX_HOME/config.toml``.
 Every call writes ``fake_invocation.json`` (argv, cwd, prompt and the
 whole environment it got) to the working directory, and appends start/end
 lines to ``$FAKE_HARNESS_LOG`` if set.  The harness environment is
@@ -128,6 +130,16 @@ def main():
             },
             fh,
         )
+    # Like the real CLIs, fail without a usable home or (Codex) config.
+    home = os.environ.get("HOME", "")
+    if not os.path.isdir(home):
+        sys.stderr.write(f"fake harness: HOME {home!r} is not a directory\n")
+        sys.exit(5)
+    if len(argv) > 1 and argv[1] == "exec":
+        config = os.path.join(os.environ.get("CODEX_HOME", ""), "config.toml")
+        if not os.path.isfile(config):
+            sys.stderr.write(f"fake harness: no Codex config at {config!r}\n")
+            sys.exit(6)
     mode = (re.search(r"FAKE_MODE=(\w+)", prompt) or [None, "ok"])[1]
     answer = json.dumps(answer_for(prompt))
     usage = (1200, 34)

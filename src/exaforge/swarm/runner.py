@@ -259,7 +259,9 @@ class AgentRunner:
             if workdir_root
             else (Path(tempfile.gettempdir()) / f"exaforge-swarm-{getpass.getuser()}")
         )
-        self.work_root = root / self.run_id
+        # Absolute: harnesses run with their attempt dir as cwd, so a relative
+        # root would make every generated path resolve beneath it again.
+        self.work_root = (root / self.run_id).resolve()
         self.on_progress = on_progress
         self.on_failure = on_failure
         self.status_counts: Counter[str] = Counter()
@@ -441,6 +443,7 @@ class AgentRunner:
         ep = lease.endpoint
         key = item_key(agent_task.task_id)
         workdir = self.work_root / key / f"attempt{attempt_no}"
+        assert workdir.is_absolute(), workdir
         shutil.rmtree(workdir, ignore_errors=True)
         workdir.mkdir(parents=True)
         self._attempts += 1

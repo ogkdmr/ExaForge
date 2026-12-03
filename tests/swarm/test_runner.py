@@ -582,3 +582,41 @@ async def test_relative_harness_path_survives_the_cwd_change(
     results, quarantine = outputs(runner)
     assert quarantine == [], quarantine[0]["reason"] if quarantine else None
     assert results[0]["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "adapter", [OpenClaudeAdapter, ClaudeCodeAdapter, CodexAdapter]
+)
+async def test_relative_workdir_root_is_resolved(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: type[HarnessAdapter],
+) -> None:
+    """Review #4793026382: with ``--workdir-root work`` the generated HOME,
+    CODEX_HOME and Codex output paths must not resolve under the attempt
+    directory once the harness runs there."""
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    runner = AgentRunner(
+        load_bundle(echo_bundle),
+        adapter(fake_harness),
+        Scheduler([SwarmEndpoint(ENDPOINT, "toy-model")]),
+        Path("out"),
+        config=RunnerConfig(timeout_s=30, max_retries=0, keep_workdirs=True),
+        workdir_root=Path("work"),
+    )
+    assert runner.work_root.is_absolute()
+    await runner.run([echo_item("w1")])
+    results, quarantine = outputs(runner)
+    assert quarantine == [], quarantine[0]["stderr_tail"] if quarantine else None
+    seen = seen_by_fake(results[0])
+    work = str(tmp_path / "work")
+    for key in ("HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+        if key in seen["env"]:
+            assert os.path.isabs(seen["env"][key]) and seen["env"][key].startswith(work)
+    for flag in ("--output-last-message", "--output-schema"):
+        if flag in seen["argv"]:
+            assert os.path.isabs(seen["argv"][seen["argv"].index(flag) + 1])

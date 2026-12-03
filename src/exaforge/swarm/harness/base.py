@@ -303,6 +303,7 @@ class HarnessAdapter(ABC):
         endpoint host exempted from any HTTP proxy, and an empty ``HOME``
         inside the workdir (no user settings, hooks, credentials or memory
         files).  Adapters add their own variables on top."""
+        require_absolute(workdir)
         env = harness_env(passthrough=task.env_passthrough)
         if endpoint.host:
             add_no_proxy(env, endpoint.host)
@@ -313,9 +314,18 @@ class HarnessAdapter(ABC):
 
     def write_prompt(self, task: AgentTask, workdir: Path) -> Path:
         """Write the prompt to ``workdir/prompt.txt`` (fed on stdin)."""
-        path = workdir / "prompt.txt"
+        path = require_absolute(workdir) / "prompt.txt"
         path.write_text(task.prompt, encoding="utf-8")
         return path
+
+
+def require_absolute(workdir: Path) -> Path:
+    """Refuse a relative workdir.  The harness runs with the workdir as its
+    cwd, so every path an adapter derives from it (HOME, CODEX_HOME, output
+    files) must be absolute or it would resolve beneath the workdir again."""
+    if not Path(workdir).is_absolute():
+        raise ValueError(f"workdir must be an absolute path, got {str(workdir)!r}")
+    return Path(workdir)
 
 
 def resolve_executable(binary: str) -> str:

@@ -1,0 +1,31 @@
+# Toy swarm task: each agent reverses one word with its Bash tool and
+# answers in JSON. Small enough to prove the machinery end to end (tool
+# call, JSON answer, schema validation, custom check) on a real endpoint.
+name: toy_echo
+description: Reverse a word with the Bash tool and report it as JSON.
+
+prompt:
+  template: prompt.md
+  fields:            # {placeholder} in prompt.md -> field of each input record
+    id: id
+    word: word
+
+input:
+  id_field: id
+
+output:
+  schema: schema.json
+  pass_schema_to_harness: false   # the prompt asks for JSON; validation happens here
+
+agent:
+  tools: [Bash]
+  timeout_s: 300
+  max_tokens: 200000
+  max_retries: 1
+  expected_context_tokens: 32768  # harness system prompt + tools + a short exchange
+
+egress:
+  hosts: []          # this task calls no external service
+
+# Optional: a SwarmTask subclass in this folder that adds a correctness check.
+entry_point: task:ToyEchoTask

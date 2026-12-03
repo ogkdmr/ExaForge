@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "toy_echo answer",
+  "type": "object",
+  "required": ["id", "word", "reversed", "length"],
+  "properties": {
+    "id": {"type": "string"},
+    "word": {"type": "string"},
+    "reversed": {"type": "string", "minLength": 1},
+    "length": {"type": "integer", "minimum": 1}
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,21 @@
+# Example endpoints file for `exaforge swarm run --endpoints` (YAML form),
+# with the KV capacity model used for admission (issue #22).
+# A plain Aegis endpoints file (one host:port per line) also works: then
+# pass --model, and admission is bounded only by -k.
+model: ergo                    # vLLM --served-model-name
+
+capacity:                      # applies to every endpoint below unless overridden
+  kv_pool_bytes: 136GiB        # one Ergo node (TP=4 x PP=3); a 2-node endpoint is ~800GiB
+  kv_bytes_per_token: 64KiB    # Ergo; for a plain dense model use
+                               #   dense: {num_layers: L, num_kv_heads: H, head_dim: D, dtype_bytes: 2}
+  per_sequence_bytes: 96MiB    # fixed per-sequence state (Ergo)
+  max_context_tokens: 131072   # set to the instance's --max-model-len
+  safety_factor: 0.9           # admit while reserved KV <= pool x 0.9
+
+metrics:                       # live signal from <endpoint>/metrics (optional)
+  enabled: true
+  interval_s: 10
+  max_kv_usage: 0.9            # pause admissions above this vllm:kv_cache_usage_perc
+
+endpoints:
+  - REPLACE_ME.hsn.cm.aurora.alcf.anl.gov:8000

@@ -31,6 +31,11 @@ the mock saw, and why the settings below are what they are:
   ``reasoning_effort``), ``max_tokens: 32000``, and ``?beta=true``.
 * ``--permission-mode dontAsk`` with ``--allowedTools`` runs the listed
   tools and denies everything else without ever prompting.
+* Each model call asks for ``max_tokens: 32000`` unless
+  ``CLAUDE_CODE_MAX_OUTPUT_TOKENS`` is set (``max_output_tokens`` option;
+  checked against the mock).  vLLM rejects a call whose prompt plus
+  ``max_tokens`` exceeds ``max_model_len``, so long-context agents need a
+  smaller value.
 """
 
 from __future__ import annotations
@@ -61,6 +66,9 @@ _MODEL_VARS = (
     "CLAUDE_CODE_SUBAGENT_MODEL",
 )
 
+#: What Claude Code 2.1.335 requests per call for an unrecognised model.
+DEFAULT_MAX_OUTPUT_TOKENS = 32000
+
 #: Keep the CLI from calling anything but the endpoint.
 _QUIET_VARS = {
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -89,12 +97,23 @@ class ClaudeCodeAdapter(HarnessAdapter):
         *,
         permission_mode: str = "dontAsk",
         bare: bool = False,
+        max_output_tokens: int | None = None,
         api_key: str = DUMMY_API_KEY,
         extra_args: Sequence[str] = (),
     ) -> None:
         super().__init__(binary, api_key=api_key, extra_args=extra_args)
+        if max_output_tokens is not None and (
+            isinstance(max_output_tokens, bool)
+            or not isinstance(max_output_tokens, int)
+            or max_output_tokens < 1
+        ):
+            raise ValueError(
+                "max_output_tokens must be a positive integer, "
+                f"got {max_output_tokens!r}"
+            )
         self.permission_mode = permission_mode
         self.bare = bare
+        self.max_output_tokens = max_output_tokens
 
     def build_command(
         self, task: AgentTask, endpoint: EndpointRef, workdir: Path
@@ -102,6 +121,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
         env = self.base_env(task, endpoint, workdir)
         env.update({var: endpoint.model for var in _MODEL_VARS})
         env.update(_QUIET_VARS)
+        if self.max_output_tokens is not None:
+            env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(self.max_output_tokens)
         env.update(
             {
                 "ANTHROPIC_BASE_URL": endpoint.url,
@@ -136,6 +157,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
         self, returncode: int, stdout: str, stderr: str, workdir: Path
     ) -> HarnessResult:
         return parse_claude_style(returncode, stdout, stderr)
+
+    def output_tokens_per_call(self) -> int:
+        return self.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS
 
     def check_tools(self, tools: Sequence[str]) -> list[str]:
         dropped = sorted(set(tools) - BARE_TOOLS) if self.bare else []

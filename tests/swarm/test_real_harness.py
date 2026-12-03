@@ -51,6 +51,10 @@ def test_real_harness_runs_the_toy_task(
     monkeypatch.setenv("no_proxy", "localhost")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", SECRET)
     monkeypatch.setenv("OPENAI_API_KEY", SECRET)
+    bundle = tmp_path / "toy"
+    shutil.copytree(TOY, bundle)
+    with open(bundle / "task.yaml", "a") as fh:  # a smaller per-call max_tokens
+        fh.write("harness_options:\n  claude_code: {max_output_tokens: 8192}\n")
     with MockEndpoint() as mock:
         endpoints = tmp_path / "aegis_endpoints.txt"
         endpoints.write_text(f"127.0.0.1:{mock.port}\n")
@@ -61,7 +65,7 @@ def test_real_harness_runs_the_toy_task(
                 "swarm",
                 "run",
                 "--bundle",
-                str(TOY),
+                str(bundle),
                 "--items",
                 str(TOY / "items.jsonl"),
                 "--endpoints",
@@ -88,5 +92,7 @@ def test_real_harness_runs_the_toy_task(
     calls = [r for r in requests if r["method"] == "POST"]
     assert len(calls) >= 8  # a tool call and an answer per agent
     assert all(r["model"] == MODEL and r["tools"] == ["Bash"] for r in calls)
+    if harness == "claude_code":
+        assert {r["max_tokens"] for r in calls} == {8192}
     assert not any(SECRET in str(r["headers"]) for r in requests)
     assert marked_processes(results[0]["run_id"]) == []

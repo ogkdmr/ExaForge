@@ -156,6 +156,10 @@ and reads `GET /v1/models`: the model name if none was given, and the served
 model's `max_model_len`, which becomes `max_context_tokens` when the endpoints
 file leaves it out. A model the endpoint does not serve stops the run
 (`--no-preflight` skips these checks; then `max_context_tokens` must be set).
+vLLM rejects calls whose prompt plus `max_tokens` exceeds `max_model_len`;
+Claude Code asks for 32000 per call unless the bundle sets
+`harness_options.claude_code.max_output_tokens`, and the run refuses to start
+if that leaves no room for a prompt.
 
 **Output** (`--out`): `results.jsonl` (validated results), `quarantine.jsonl`
 (everything else, with the raw output), `summary.json`, `monitor.jsonl` and

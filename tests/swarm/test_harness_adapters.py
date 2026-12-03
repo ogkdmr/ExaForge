@@ -268,6 +268,23 @@ class TestClaudeCode:
         assert_no_secret_leaks(env)
         assert_proxy_exempt(env)
 
+    def test_max_output_tokens(self, tmp_path: Path) -> None:
+        default = ClaudeCodeAdapter()
+        assert default.output_tokens_per_call() == 32000  # the CLI's own default
+        assert (
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
+            not in default.build_command(TASK, EP, tmp_path).env
+        )
+        adapter = get_harness("claude_code", max_output_tokens=8192)
+        assert adapter.output_tokens_per_call() == 8192
+        env = adapter.build_command(TASK, EP, tmp_path).env
+        assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "8192"
+        for bad in (0, -1, "8k", True):
+            with pytest.raises(ValueError, match="positive integer"):
+                ClaudeCodeAdapter(max_output_tokens=bad)  # type: ignore[arg-type]
+        assert OpenClaudeAdapter().output_tokens_per_call() is None
+        assert CodexAdapter().output_tokens_per_call() is None
+
     def test_no_tools_means_empty_allowlist(self, tmp_path: Path) -> None:
         argv = ClaudeCodeAdapter().build_command(AgentTask("i", "p"), EP, tmp_path).argv
         assert "--allowedTools" not in argv and argv[-2:] == ["--tools", ""]

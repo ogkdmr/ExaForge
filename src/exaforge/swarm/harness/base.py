@@ -232,6 +232,14 @@ class HarnessAdapter(ABC):
         honour exactly (default: none)."""
         return []
 
+    def output_tokens_per_call(self) -> int | None:
+        """The ``max_tokens`` the harness requests per model call, if known.
+
+        vLLM rejects a request whose prompt plus ``max_tokens`` exceeds the
+        model's ``max_model_len``, so this bounds the usable context.
+        """
+        return None
+
     def healthcheck(self, timeout: float = 30.0) -> HealthReport:
         """Check that the binary exists and answers ``--version``."""
         path = shutil.which(self.binary)

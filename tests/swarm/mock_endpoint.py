@@ -294,6 +294,7 @@ class _Server(ThreadingHTTPServer):
                     "path": path,
                     "headers": headers,
                     "model": body.get("model"),
+                    "max_tokens": body.get("max_tokens"),
                     "tools": [
                         t.get("name") or t.get("function", {}).get("name")
                         for t in body.get("tools", [])

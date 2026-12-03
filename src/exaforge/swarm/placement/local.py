@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from exaforge.config import MonitorConfig
 from exaforge.monitor import Monitor
 from exaforge.swarm.endpoints import fetch_served_models, load_endpoints, probe_health
-from exaforge.swarm.harness import get_harness
+from exaforge.swarm.harness import HarnessAdapter, get_harness
 from exaforge.swarm.job import SwarmJob
 from exaforge.swarm.placement.base import Placement, SwarmSetupError
 from exaforge.swarm.runner import AgentRunner, read_items
@@ -88,6 +88,7 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
     fill_max_context(endpoints)
 
     config = job.runner_config(task.manifest)
+    check_output_headroom(harness, endpoints, config.expected_context_tokens)
     for ep in endpoints:
         if ep.capacity is not None:
             logger.info(
@@ -138,6 +139,45 @@ def fill_max_context(endpoints: list[SwarmEndpoint]) -> None:
         logger.info(
             "%s: max_context_tokens = %d (max_model_len)", ep.url, ep.max_model_len
         )
+
+
+def check_output_headroom(
+    harness: HarnessAdapter,
+    endpoints: list[SwarmEndpoint],
+    expected_context_tokens: int | None,
+) -> None:
+    """Make sure prompt + per-call ``max_tokens`` can stay under each
+    endpoint's context limit: fail if the harness's ``max_tokens`` leaves no
+    room for a prompt at all, warn if it leaves less than the expected
+    context."""
+    per_call = harness.output_tokens_per_call()
+    if per_call is None:
+        return
+    hint = f"set harness_options.{harness.name}.max_output_tokens in task.yaml"
+    for ep in endpoints:
+        limit = ep.max_model_len or (
+            ep.capacity.max_context_tokens if ep.capacity else None
+        )
+        if limit is None:
+            continue
+        room = limit - per_call
+        if room <= 0:
+            raise SwarmSetupError(
+                f"{harness.name} asks for max_tokens={per_call} per call, but "
+                f"{ep.url} allows {limit} tokens in total; {hint}"
+            )
+        if expected_context_tokens is not None and expected_context_tokens > room:
+            logger.warning(
+                "%s: with max_tokens=%d per call, prompts over %d tokens exceed the "
+                "context limit (%d) and are rejected, but agents expect %d tokens "
+                "of context; %s",
+                ep.url,
+                per_call,
+                room,
+                limit,
+                expected_context_tokens,
+                hint,
+            )
 
 
 async def preflight(endpoints: list[SwarmEndpoint]) -> None:

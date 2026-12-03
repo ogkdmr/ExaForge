@@ -489,3 +489,91 @@ def test_bad_bundle_and_items(
         ],
     )
     assert result.exit_code == 2 and "Items file not found" in result.output
+
+
+def test_output_headroom_check(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from exaforge.swarm.harness import ClaudeCodeAdapter, OpenClaudeAdapter
+    from exaforge.swarm.placement import SwarmSetupError
+    from exaforge.swarm.placement.local import check_output_headroom
+
+    ep = SwarmEndpoint("http://a:8000", "m", max_model_len=131072)
+    with caplog.at_level(logging.WARNING):
+        check_output_headroom(ClaudeCodeAdapter(), [ep], 65536)  # 65536 <= 99072
+        assert caplog.records == []
+        check_output_headroom(ClaudeCodeAdapter(), [ep], 120000)
+        (warning,) = caplog.records
+        assert "prompts over 99072 tokens" in warning.getMessage()
+        assert "harness_options.claude_code.max_output_tokens" in warning.getMessage()
+        caplog.clear()
+        check_output_headroom(ClaudeCodeAdapter(max_output_tokens=8192), [ep], 120000)
+        assert caplog.records == []
+    small = SwarmEndpoint("http://b:8000", "m", max_model_len=16384)
+    with pytest.raises(SwarmSetupError, match="max_tokens=32000 per call"):
+        check_output_headroom(ClaudeCodeAdapter(), [small], None)
+    check_output_headroom(OpenClaudeAdapter(), [small], None)  # per-call budget unknown
+    check_output_headroom(
+        ClaudeCodeAdapter(), [SwarmEndpoint("http://c:8000", "m")], None
+    )
+
+
+def test_claude_code_max_tokens_beyond_the_context_stops_the_run(
+    tmp_path: Path,
+    endpoints_txt: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_endpoint_checks(monkeypatch, {"small": 16384})
+    result = swarm_run(
+        tmp_path,
+        "--endpoints",
+        str(endpoints_txt),
+        "--harness",
+        "claude_code",
+        "--harness-bin",
+        fake_harness,
+        "--model",
+        "small",
+    )
+    assert result.exit_code == 2
+    assert "max_output_tokens" in " ".join(result.output.split())
+
+    # Lowering max_output_tokens in the bundle fixes it.
+    import shutil
+
+    bundle = tmp_path / "toy"
+    shutil.copytree(TOY, bundle)
+    with open(bundle / "task.yaml", "a") as fh:
+        fh.write("harness_options:\n  claude_code: {max_output_tokens: 4096}\n")
+    result = cli.invoke(
+        app,
+        [
+            "swarm",
+            "run",
+            "--bundle",
+            str(bundle),
+            "--items",
+            str(TOY / "items.jsonl"),
+            "--endpoints",
+            str(endpoints_txt),
+            "--harness",
+            "claude_code",
+            "--harness-bin",
+            fake_harness,
+            "--model",
+            "small",
+            "--limit",
+            "1",
+            "--keep-workdirs",
+            "--out",
+            str(tmp_path / "out2"),
+            "--workdir-root",
+            str(tmp_path / "work2"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    (record,) = read_jsonl(tmp_path / "out2" / "results.jsonl")
+    workdir = Path(record["attempt_log"][0]["workdir"])
+    env = json.loads((workdir / "fake_invocation.json").read_text())["env"]
+    assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "4096"

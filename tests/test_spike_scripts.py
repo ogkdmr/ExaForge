@@ -191,6 +191,17 @@ class TestBadSettings:
         assert r.returncode == 1
         assert "FATAL: 4 instances x 4 tiles" in r.stdout
 
+    def test_port_range_must_fit(self, tmp_path: Path) -> None:
+        # gpt-oss: 3 instances, so ports PORT_START .. PORT_START+2.
+        for bad in ("abc", "0", "08000", "65534", "123456", "80 00"):
+            r = _dry_run(tmp_path, nodes=1, PORT_START=bad)
+            assert r.returncode == 1, bad
+            assert "FATAL: PORT_START" in r.stdout, bad
+        r = _dry_run(tmp_path, nodes=1, PORT_START="65533")
+        assert r.returncode == 0, r.stdout + r.stderr
+        ports = [_flag(argv, "--port") for _, argv in _instances(r.stdout).values()]
+        assert ports == ["65533", "65534", "65535"]
+
     def test_invalid_values_fail(self, tmp_path: Path) -> None:
         missing = str(tmp_path / "missing.env")
         for bad in ({"TILES_PER_INSTANCE": "0"}, {"NUMA": "socket1"},

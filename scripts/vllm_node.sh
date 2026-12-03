@@ -61,6 +61,8 @@ N=$INSTANCES_PER_NODE T=$TILES_PER_INSTANCE PORT_START=${PORT_START:-8000}
   fail "INSTANCES_PER_NODE ($N) and TILES_PER_INSTANCE ($T) must be positive integers"
 [ $((N * T)) -le $TILES_PER_NODE ] ||
   fail "$N instances x $T tiles needs more than the $TILES_PER_NODE tiles of a node"
+[[ $PORT_START =~ ^[1-9][0-9]{0,4}$ ]] && [ $((PORT_START + N - 1)) -le 65535 ] ||
+  fail "PORT_START ($PORT_START) must be a decimal port with all $N port(s) in 1-65535"
 case ${NUMA:=socket0} in
   socket0) NUMACTL=(numactl --cpunodebind=0 --membind=0) ;;
   none) NUMACTL=() ;;

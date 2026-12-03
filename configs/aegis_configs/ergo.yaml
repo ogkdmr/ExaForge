@@ -1,0 +1,73 @@
+# Amazon Ergo (1.1T MoE, MXFP4) as a swarm backend (issue #19): ONE instance
+# per node at TP=4 x PP=3 over all 12 tiles; one node on the debug queue.
+# 16 nodes: ergo_16.yaml (keep the two in sync).
+#
+# Needs the Aegis `ergo-support` branch (ExaForge #14, #16-#18) for
+# frameworks_module, pipeline_parallel_size, env, dtype/trust_remote_code/
+# enforce_eager, numa, prewarm, per-model startup_timeout and plain-directory
+# model_source.  Aegis main ignores those keys: it would size each instance
+# from TP alone (4 tiles, 3 per node, no PP) and fail to load the model.  The
+# aegis in aegis_env must be that branch.
+# The serving recipe is Ergo-Aurora-Deploy scripts/serve_ergo.sh; the same
+# server under the ExaForge spike is scripts/presets/ergo.env.
+# HF token: not needed (local weights); Aegis reads $HF_TOKEN if set.
+port_start: 8000
+hf_home: /tmp/hf_home
+walltime: "1:00:00"
+account: ModCon
+queue: debug
+filesystems: flare:home
+frameworks_module: frameworks/2026.1.0   # ALCF's vLLM 0.26.1 XPU, instead of conda_env
+aegis_env: /home/ogokdemir/.conda/envs/exaforge-env/
+startup_timeout: 1800   # job-wide; the per-model value below says the same
+
+models:
+  - model: ergo                 # also the served model name (--served-model-name ergo)
+    instances: 1
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 3   # 4 x 3 = 12 tiles: one instance per node
+    # Plain checkpoint directory (626 GB, 65 shards): broadcast-staged to
+    # /tmp/Ergo and served from there.
+    model_source: /lus/flare/projects/ModCon/ogokdemir/models/Ergo
+    download_weights: false
+    startup_timeout: 1800       # cold start ~9-13 min from Lustre
+    # As serve_ergo.sh: no --dtype (config.json says bfloat16) and no
+    # --trust-remote-code (no auto_map; the plugin provides the code).
+    dtype: null
+    trust_remote_code: false
+    enforce_eager: true         # XPU decode graphs: see the commented lines below
+    numa: none                  # a 12-tile instance spans both sockets
+    prewarm: []                 # the harmony pre-warm is for gpt-oss
+    env:
+      # The Ergo vLLM plugin.  NOTE: its `ergo` tokenizer and reasoning/tool-call
+      # parsers are on Ergo-Aurora-Deploy branch chat-features (~/ergo-chat/plugin)
+      # until that merges into main; ~/ergo must have them, or point this at
+      # /home/ogokdemir/ergo-chat/plugin.
+      PYTHONPATH: /home/ogokdemir/ergo/plugin
+      VLLM_WORKER_MULTIPROC_METHOD: spawn
+      TORCH_COMPILE_DISABLE: "1"
+      CCL_PROCESS_LAUNCHER: "None"   # the frameworks module sets pmix
+      # VLLM_HOST_IP (HSN address) is set by the Aegis instance template.
+      # XPU decode graphs (1.26x single-stream decode): uncomment this, set
+      # enforce_eager: false and uncomment --compilation-config below.
+      # VLLM_XPU_ENABLE_XPU_GRAPH: "1"
+    extra_vllm_args:
+      - --max-model-len
+      - "65536"
+      - --max-num-seqs
+      - "64"
+      - --max-num-batched-tokens
+      - "2048"
+      - --gpu-memory-utilization
+      - "0.95"
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - ergo
+      - --reasoning-parser
+      - ergo
+      # The JSON must reach vLLM as one argument: check how the instance
+      # template quotes extra_vllm_args before enabling.
+      # - --compilation-config
+      # - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32,48,64]}'
+
+bench: false

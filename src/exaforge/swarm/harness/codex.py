@@ -6,8 +6,8 @@ not installed on the login node, so neither the command line nor vLLM's
 ``/v1/responses`` route has been exercised.  :meth:`healthcheck` reports a
 missing binary clearly before any agent starts.
 
-Each agent gets its own ``CODEX_HOME`` inside its workdir holding a
-generated ``config.toml``: a custom model provider pointing at
+Each agent gets an empty ``HOME`` and its own ``CODEX_HOME`` inside its
+workdir, holding a generated ``config.toml``: a custom model provider pointing at
 ``http://<ep>/v1`` with ``wire_api = "responses"`` and a dummy key read
 from an environment variable, ``approval_policy = "never"`` (never ask),
 and a configurable sandbox (default ``workspace-write`` with network on,
@@ -76,11 +76,7 @@ class CodexAdapter(HarnessAdapter):
     ) -> None:
         if sandbox not in SANDBOX_MODES:
             raise ValueError(f"sandbox must be one of {SANDBOX_MODES}, got {sandbox!r}")
-        # CODEX_HOME isolates Codex's own state; HOME stays the user's so
-        # the agent's shell tools behave normally.
-        super().__init__(
-            binary, isolate_home=False, api_key=api_key, extra_args=extra_args
-        )
+        super().__init__(binary, api_key=api_key, extra_args=extra_args)
         self.sandbox = sandbox
         self.network_access = network_access
         self.wire_api = wire_api
@@ -116,7 +112,7 @@ class CodexAdapter(HarnessAdapter):
         (codex_home / "config.toml").write_text(
             self.render_config(endpoint), encoding="utf-8"
         )
-        env = self.base_env(endpoint, workdir)
+        env = self.base_env(task, endpoint, workdir)
         env["CODEX_HOME"] = str(codex_home)
         env[KEY_ENV] = self.api_key
         argv = [

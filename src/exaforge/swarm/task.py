@@ -20,6 +20,7 @@ in the manifest (see ``docs/writing-a-task.md``)::
       max_tokens: 200000
       max_retries: 1
       expected_context_tokens: 16384 # KV admission estimate per agent
+      env_passthrough: []            # extra environment variables for agents
     egress:
       hosts: []                      # external hosts the task calls
     harness_options: {}              # per-harness adapter options
@@ -47,8 +48,9 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from exaforge.swarm.harness.base import check_env_passthrough
 from exaforge.tasks.loader import load_class
 
 logger = logging.getLogger(__name__)
@@ -90,6 +92,14 @@ class AgentSpec(_Strict):
     max_tokens: int | None = Field(default=None, gt=0)
     max_retries: int = Field(default=1, ge=0)
     expected_context_tokens: int | None = Field(default=None, gt=0)
+    #: Variables copied from the runner's environment into every agent's
+    #: (the harness environment is otherwise allowlisted).
+    env_passthrough: list[str] = Field(default_factory=list)
+
+    @field_validator("env_passthrough")
+    @classmethod
+    def _check_passthrough(cls, names: list[str]) -> list[str]:
+        return check_env_passthrough(names)
 
 
 class EgressSpec(_Strict):

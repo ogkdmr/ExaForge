@@ -7,19 +7,25 @@ an environment and a prompt file, and turns the process output back into
 a :class:`HarnessResult`.  The runner owns the process lifetime
 (timeouts, kills, retries); adapters never start agent processes.
 
-Environment rule: the parent environment is copied **minus** every
-variable that steers a harness (:data:`SCRUBBED_ENV_PREFIXES`), then the
-adapter sets its own values explicitly.  On Aurora the login shell exports
-an Argo-proxy ``OPENAI_BASE_URL``/``OPENAI_MODEL``/``CLAUDE_CODE_USE_OPENAI``,
-and a parent Claude Code session exports ``ANTHROPIC_AUTH_TOKEN``, which
-Claude Code would otherwise send to the vLLM endpoint as a Bearer token.
+Environment rule (default deny): a harness inherits only the variables
+in :data:`ALLOWED_ENV` (``PATH``, locale, ``TZ``, ``TERM``, ``TMPDIR``,
+user name, proxy settings) plus the names a task lists in
+``env_passthrough``.  The adapter then sets its own variables (endpoint,
+model, key, an isolated ``HOME``), which nothing inherited can override.
+Tokens such as ``HF_TOKEN`` or ``GH_TOKEN`` never reach an agent unless
+passed through by name.  This also keeps out the Argo-proxy
+``OPENAI_BASE_URL`` that Aurora login shells export, and a parent Claude
+Code session's ``ANTHROPIC_AUTH_TOKEN``, which Claude Code would otherwise
+send to the vLLM endpoint as a Bearer token.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -27,10 +33,42 @@ from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import urlparse
 
-#: Inherited variables removed before an adapter builds its environment
-#: (``CLAUDE`` covers ``CLAUDECODE``, ``CLAUDE_CODE_*`` and
-#: ``CLAUDE_CONFIG_DIR``).
-SCRUBBED_ENV_PREFIXES: tuple[str, ...] = ("OPENAI_", "ANTHROPIC_", "CLAUDE", "CODEX_")
+#: The only inherited variables a harness sees (plus ``env_passthrough``).
+ALLOWED_ENV: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "TZ",
+        "TERM",
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+    }
+)
+#: Inherited by prefix (``LC_ALL``, ``LC_CTYPE``, ...).
+ALLOWED_ENV_PREFIXES: tuple[str, ...] = ("LC_",)
+
+#: Set only by adapters and the runner, never inherited or passed through
+#: (``CLAUDE`` covers ``CLAUDECODE``, ``CLAUDE_CODE_*``, ``CLAUDE_CONFIG_DIR``).
+RESERVED_ENV_PREFIXES: tuple[str, ...] = (
+    "OPENAI_",
+    "ANTHROPIC_",
+    "CLAUDE",
+    "CODEX_",
+    "EXAFORGE_SWARM_",
+)
+RESERVED_ENV: frozenset[str] = frozenset({"HOME"})
+
+#: Set by the runner in every harness environment, unique per attempt.
+MARKER_ENV = "EXAFORGE_SWARM_AGENT"
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 #: Placeholder API key; Aegis-launched vLLM endpoints do not check keys.
 DUMMY_API_KEY = "dummy"
@@ -50,12 +88,16 @@ class AgentTask:
         Tool allowlist in the harness's own tool names (e.g. ``Bash``).
     json_schema : dict, optional
         Output schema handed to harnesses that support structured output.
+    env_passthrough : tuple[str, ...]
+        Extra variables copied from the runner's environment (see
+        :func:`check_env_passthrough`).
     """
 
     task_id: str
     prompt: str
     tools: tuple[str, ...] = ()
     json_schema: dict[str, Any] | None = None
+    env_passthrough: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -138,9 +180,6 @@ class HarnessAdapter(ABC):
     ----------
     binary : str, optional
         Executable name or path; defaults to :attr:`default_binary`.
-    isolate_home : bool
-        Give every agent its own empty ``HOME`` inside its workdir, so no
-        user settings, hooks, credentials or memory files leak in.
     api_key : str
         Key passed to the endpoint (vLLM ignores it unless ``--api-key``).
     extra_args : sequence of str
@@ -160,12 +199,10 @@ class HarnessAdapter(ABC):
         self,
         binary: str | None = None,
         *,
-        isolate_home: bool = True,
         api_key: str = DUMMY_API_KEY,
         extra_args: Sequence[str] = (),
     ) -> None:
         self.binary = binary or self.default_binary
-        self.isolate_home = isolate_home
         self.api_key = api_key
         self.extra_args = list(extra_args)
 
@@ -209,14 +246,15 @@ class HarnessAdapter(ABC):
                 f"{hint} (adapter status: {self.verification})",
             )
         try:
-            proc = subprocess.run(
-                [path, "--version"],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=scrubbed_env(),
-                stdin=subprocess.DEVNULL,
-            )
+            with tempfile.TemporaryDirectory(prefix="exaforge-healthcheck-") as home:
+                proc = subprocess.run(
+                    [path, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env={**harness_env(), "HOME": home},
+                    stdin=subprocess.DEVNULL,
+                )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return HealthReport(
                 False,
@@ -248,17 +286,19 @@ class HarnessAdapter(ABC):
     # Helpers for subclasses
     # ------------------------------------------------------------------
 
-    def base_env(self, endpoint: EndpointRef, workdir: Path) -> dict[str, str]:
-        """Parent environment without harness-steering variables, with the
-        endpoint host exempted from any HTTP proxy, and (optionally) an
-        isolated ``HOME``."""
-        env = scrubbed_env()
+    def base_env(
+        self, task: AgentTask, endpoint: EndpointRef, workdir: Path
+    ) -> dict[str, str]:
+        """The allowlisted parent variables plus the task's passthrough, the
+        endpoint host exempted from any HTTP proxy, and an empty ``HOME``
+        inside the workdir (no user settings, hooks, credentials or memory
+        files).  Adapters add their own variables on top."""
+        env = harness_env(passthrough=task.env_passthrough)
         if endpoint.host:
             add_no_proxy(env, endpoint.host)
-        if self.isolate_home:
-            home = workdir / "home"
-            home.mkdir(parents=True, exist_ok=True)
-            env["HOME"] = str(home)
+        home = workdir / "home"
+        home.mkdir(parents=True, exist_ok=True)
+        env["HOME"] = str(home)
         return env
 
     def write_prompt(self, task: AgentTask, workdir: Path) -> Path:
@@ -268,11 +308,40 @@ class HarnessAdapter(ABC):
         return path
 
 
-def scrubbed_env(parent: dict[str, str] | None = None) -> dict[str, str]:
-    """Copy of *parent* (default ``os.environ``) without the variables in
-    :data:`SCRUBBED_ENV_PREFIXES`."""
+def harness_env(
+    parent: dict[str, str] | None = None, passthrough: Sequence[str] = ()
+) -> dict[str, str]:
+    """The inherited part of a harness environment: the variables of
+    *parent* (default ``os.environ``) in :data:`ALLOWED_ENV` or with an
+    allowed prefix, plus the *passthrough* names that are set."""
     source = os.environ if parent is None else parent
-    return {k: v for k, v in source.items() if not k.startswith(SCRUBBED_ENV_PREFIXES)}
+    env = {
+        k: v
+        for k, v in source.items()
+        if k in ALLOWED_ENV or k.startswith(ALLOWED_ENV_PREFIXES)
+    }
+    for name in check_env_passthrough(passthrough):
+        if name in source:
+            env[name] = source[name]
+    return env
+
+
+def check_env_passthrough(names: Sequence[str]) -> list[str]:
+    """Validate ``env_passthrough`` names; return them as a list.
+
+    Raises ``ValueError`` for a malformed name or one an adapter sets
+    itself (``HOME``, ``OPENAI_*``, ``ANTHROPIC_*``, ``CLAUDE*``,
+    ``CODEX_*``, ``EXAFORGE_SWARM_*``).
+    """
+    for name in names:
+        if not _ENV_NAME.fullmatch(name):
+            raise ValueError(f"env_passthrough: {name!r} is not a variable name")
+        if name in RESERVED_ENV or name.startswith(RESERVED_ENV_PREFIXES):
+            raise ValueError(
+                f"env_passthrough: {name} is set by the harness adapter and "
+                "cannot be passed through"
+            )
+    return list(names)
 
 
 def add_no_proxy(env: dict[str, str], host: str) -> None:

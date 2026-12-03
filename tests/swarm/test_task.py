@@ -62,6 +62,15 @@ class TestManifest:
                 bundle(tmp_path, {**BASE, "agent": {"timout_s": 3}})
             )
 
+    def test_env_passthrough(self, tmp_path: Path) -> None:
+        agent = {"env_passthrough": ["NCBI_API_KEY", "HF_TOKEN"]}  # explicit is fine
+        m = TaskManifest.from_bundle(bundle(tmp_path, {**BASE, "agent": agent}))
+        assert m.agent.env_passthrough == ["NCBI_API_KEY", "HF_TOKEN"]
+        for reserved in ("HOME", "OPENAI_API_KEY", "CLAUDE_CODE_USE_OPENAI"):
+            agent = {"env_passthrough": [reserved]}
+            with pytest.raises(ValidationError, match="set by the harness adapter"):
+                TaskManifest.from_bundle(bundle(tmp_path, {**BASE, "agent": agent}))
+
     def test_missing_manifest(self, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError):
             load_bundle(tmp_path)

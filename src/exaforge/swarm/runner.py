@@ -47,18 +47,17 @@ from typing import IO, Any
 
 from exaforge.lustre import atomic_write
 from exaforge.swarm.harness.base import (
+    MARKER_ENV,
     AgentTask,
     HarnessAdapter,
     HarnessCommand,
     HarnessResult,
+    check_env_passthrough,
 )
 from exaforge.swarm.scheduler import AdmissionError, Lease, Scheduler
 from exaforge.swarm.task import SwarmTask, Validation
 
 logger = logging.getLogger(__name__)
-
-#: Set in every harness environment to a value unique to the attempt.
-MARKER_ENV = "EXAFORGE_SWARM_AGENT"
 
 RESULTS_FILE = "results.jsonl"
 QUARANTINE_FILE = "quarantine.jsonl"
@@ -88,8 +87,12 @@ class RunnerConfig:
     kill_grace_s: float = 5.0
     keep_workdirs: bool = False
     limit: int = 0
+    #: Extra variables passed to every agent, on top of the bundle's
+    #: ``agent.env_passthrough``.
+    env_passthrough: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        check_env_passthrough(self.env_passthrough)
         if self.concurrency < 1:
             raise ValueError("concurrency must be >= 1")
         if self.timeout_s <= 0:
@@ -266,6 +269,12 @@ class AgentRunner:
         self._total = 0
         self._results: IO[str] | None = None
         self._quarantine: IO[str] | None = None
+        #: The bundle's passthrough list plus the run's extras, deduplicated.
+        self.env_passthrough: tuple[str, ...] = tuple(
+            dict.fromkeys(
+                [*task.manifest.agent.env_passthrough, *self.config.env_passthrough]
+            )
+        )
 
     # -- main loop --------------------------------------------------------
 
@@ -386,6 +395,7 @@ class AgentRunner:
                 prompt=prompt,
                 tools=tuple(self.task.manifest.agent.tools),
                 json_schema=self.task.harness_schema(),
+                env_passthrough=self.env_passthrough,
             )
             outcome: _Outcome | None = None
             for attempt_no in range(1, self.config.max_retries + 2):

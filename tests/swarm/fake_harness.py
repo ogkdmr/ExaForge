@@ -15,9 +15,11 @@ children's PIDs to ``fake_pids.txt`` in the working directory.
 
 The answer: for a prompt with ``Item: X`` and ``Word: Y`` lines (the toy
 example) the correct toy JSON; for ``ECHO=<w>`` the JSON ``{"echo": "<w>"}``.
-Every call writes ``fake_invocation.json`` (argv and the harness-related
-environment) to the working directory, and appends start/end lines to
-``$FAKE_HARNESS_LOG`` if set.
+Every call writes ``fake_invocation.json`` (argv, cwd, prompt and the
+whole environment it got) to the working directory, and appends start/end
+lines to ``$FAKE_HARNESS_LOG`` if set.  The harness environment is
+allowlisted, so tests pass ``FAKE_HARNESS_LOG``/``FAKE_HARNESS_STATE``
+through with ``env_passthrough``.
 """
 
 import hashlib
@@ -27,19 +29,6 @@ import re
 import subprocess
 import sys
 import time
-
-ENV_KEYS = (
-    "OPENAI_",
-    "ANTHROPIC_",
-    "CLAUDE",
-    "CODEX_",
-    "EXAFORGE_",
-    "DISABLE_",
-    "ENABLE_",
-    "HOME",
-    "no_proxy",
-    "NO_PROXY",
-)
 
 
 def log(event):
@@ -135,7 +124,7 @@ def main():
                 "argv": argv,
                 "cwd": os.getcwd(),
                 "prompt": prompt,
-                "env": {k: v for k, v in os.environ.items() if k.startswith(ENV_KEYS)},
+                "env": dict(os.environ),
             },
             fh,
         )

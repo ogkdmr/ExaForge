@@ -169,6 +169,60 @@ def test_overrides(tmp_path: Path, endpoints_txt: Path, fake_harness: str) -> No
     )
 
 
+def test_env_passthrough_flag(
+    tmp_path: Path,
+    endpoints_txt: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NCBI_API_KEY", "wanted")
+    monkeypatch.setenv("HF_TOKEN", "hf-secret")
+    result = swarm_run(
+        tmp_path,
+        "--endpoints",
+        str(endpoints_txt),
+        "--harness",
+        "claude_code",
+        "--harness-bin",
+        fake_harness,
+        "--model",
+        "m",
+        "--no-preflight",
+        "--limit",
+        "1",
+        "--keep-workdirs",
+        "--env-passthrough",
+        "NCBI_API_KEY",
+        "--env-passthrough",
+        "NOT_SET_HERE",
+    )
+    assert result.exit_code == 0, result.output
+    out = tmp_path / "out"
+    (job_file,) = out.glob("job-*.yaml")
+    job = yaml.safe_load(job_file.read_text())
+    assert job["env_passthrough"] == ["NCBI_API_KEY", "NOT_SET_HERE"]
+    (record,) = read_jsonl(out / "results.jsonl")
+    workdir = Path(record["attempt_log"][0]["workdir"])
+    env = json.loads((workdir / "fake_invocation.json").read_text())["env"]
+    assert env["NCBI_API_KEY"] == "wanted"
+    assert "HF_TOKEN" not in env and "hf-secret" not in env.values()
+
+
+def test_env_passthrough_of_a_reserved_name_is_refused(
+    tmp_path: Path, endpoints_txt: Path
+) -> None:
+    result = swarm_run(
+        tmp_path,
+        "--endpoints",
+        str(endpoints_txt),
+        "--harness",
+        "openclaude",
+        "--env-passthrough",
+        "OPENAI_API_KEY",
+    )
+    assert result.exit_code == 2 and "set by the harness adapter" in result.output
+
+
 @pytest.mark.parametrize(
     "placement, text", [("separate", "Phase 2"), ("colocated", "#12")]
 )

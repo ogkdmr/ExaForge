@@ -53,6 +53,8 @@ agent:
   max_tokens: 400000           # token budget per attempt (harness-reported)
   max_retries: 1               # retries after a timeout, crash or unparseable output
   expected_context_tokens: 65536   # per-agent KV estimate used for admission
+  env_passthrough: [NCBI_API_KEY]  # extra environment variables agents get
+                                   # (see "Security model")
 
 egress:
   hosts: [data.rcsb.org]       # external hosts the agents call (recorded for the
@@ -140,11 +142,27 @@ Every record ends as **exactly one line** in one of two files in `--out`:
 
 | Harness | Tools | `harness_options` |
 |---|---|---|
-| `openclaude` | allowlist via `--tools`; `--bare` keeps only Bash, Edit, Read | `permission_mode` (`bypassPermissions`), `bare` (`true`), `isolate_home` (`true`), `api_key`, `extra_args` |
+| `openclaude` | allowlist via `--tools`; `--bare` keeps only Bash, Edit, Read | `permission_mode` (`bypassPermissions`), `bare` (`true`), `api_key`, `extra_args` |
 | `claude_code` | allowlist via `--tools` and `--allowedTools` | `permission_mode` (`dontAsk`), `bare` (`false`), `api_key`, `extra_args` |
 | `codex` | not applied: Codex always has its shell tool | `sandbox` (`workspace-write`), `network_access` (`true`), `wire_api` (`responses`), `api_key`, `extra_args` |
 
-With an isolated home the agent's `~` is its workdir: user dotfiles and user-site Python packages are not visible to its tools.
+### Security model
+
+Agents run commands the model writes, so each one gets as little as possible.
+
+**Environment: default deny.** An agent's process inherits only `PATH`, `LANG`, `LC_*`, `TZ`, `TERM`, `TMPDIR`, `USER`, `LOGNAME` and the proxy variables (`http_proxy`, `https_proxy`, `no_proxy` and their upper-case forms). The adapter then adds its own variables, which nothing inherited can override: the endpoint URL, served model and dummy key (`OPENAI_*`, `ANTHROPIC_*`, Codex's provider key), telemetry switches, the agent's `HOME`, and the runner's `EXAFORGE_SWARM_AGENT` marker. Anything else in your shell is **not** passed, including `HF_TOKEN`, `GH_TOKEN`, cloud credentials, an SSH agent socket, `LD_LIBRARY_PATH` and `PYTHONPATH`. A task that needs a variable names it in `agent.env_passthrough`, or a run adds it with `--env-passthrough NAME` (repeatable); the two lists are merged. Names an adapter sets itself (`HOME`, `OPENAI_*`, `ANTHROPIC_*`, `CLAUDE*`, `CODEX_*`, `EXAFORGE_SWARM_*`) are refused, and a listed variable that is not set is skipped with a warning.
+
+**Home and workdir.** Each agent runs in its own workdir under node-local temp space, with an empty `HOME` inside it (Codex also gets its own `CODEX_HOME` there). No user settings, hooks, plugins, credentials, `CLAUDE.md` or memory files reach the harness. The agent's tools see the same empty home, so user dotfiles and user-site Python packages are not visible to them either. The workdir is deleted after each attempt unless `--keep-workdirs` is given.
+
+**Permissions.** Every harness runs non-interactively, so nothing ever waits for a person:
+
+| Harness | Permission mode |
+|---|---|
+| `openclaude` | `--permission-mode bypassPermissions`: every call to an allowlisted tool runs |
+| `claude_code` | `--permission-mode dontAsk` with `--allowedTools <agent.tools>`: the listed tools run, anything else is denied |
+| `codex` | `approval_policy = "never"` and `sandbox_mode = "workspace-write"`: writes are limited to the workdir and temp space; network access is on |
+
+**What this is not.** Agents run as your user, with your file-system permissions. An agent with `Bash` can read anything you can read, and must be assumed able to write anywhere you can, shared file systems included. Only Codex's `workspace-write` sandbox limits writes, and only where that sandbox works on the node (unverified on Aurora). The per-agent workdir and empty `HOME` keep your settings and secrets out of the agent's environment; they are not a sandbox. Network egress is not restricted either (`egress.hosts` is recorded, not enforced). Run swarms from an account whose data you are prepared to expose to the model's commands.
 
 ### Worked example: `examples/toy_echo`
 

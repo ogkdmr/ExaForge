@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 from collections.abc import Coroutine
 from pathlib import Path
@@ -110,6 +111,9 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
         config=config,
         workdir_root=job.workdir_root,
     )
+    unset = [name for name in runner.env_passthrough if name not in os.environ]
+    if unset:
+        logger.warning("env_passthrough variable(s) not set, so not passed: %s", unset)
     Path(job.out_dir).mkdir(parents=True, exist_ok=True)
     job.write_yaml(Path(job.out_dir) / f"job-{runner.run_id}.yaml")
     return runner

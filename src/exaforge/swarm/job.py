@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from exaforge.swarm.harness.base import check_env_passthrough
 from exaforge.swarm.runner import RunnerConfig
 from exaforge.swarm.task import TaskManifest
 
@@ -41,6 +42,13 @@ class SwarmJob(BaseModel):
     limit: int = Field(default=0, ge=0)
     keep_workdirs: bool = False
     preflight: bool = True
+    #: Extra variables for every agent, on top of the bundle's list.
+    env_passthrough: list[str] = Field(default_factory=list)
+
+    @field_validator("env_passthrough")
+    @classmethod
+    def _check_passthrough(cls, names: list[str]) -> list[str]:
+        return check_env_passthrough(names)
 
     def runner_config(self, manifest: TaskManifest) -> RunnerConfig:
         """Runner settings: these flags, falling back to ``task.yaml``."""
@@ -55,6 +63,7 @@ class SwarmJob(BaseModel):
             expected_context_tokens=agent.expected_context_tokens,
             keep_workdirs=self.keep_workdirs,
             limit=self.limit,
+            env_passthrough=tuple(self.env_passthrough),
         )
 
     def write_yaml(self, path: Path) -> None:

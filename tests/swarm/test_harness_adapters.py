@@ -19,7 +19,12 @@ from exaforge.swarm.harness import (
     OpenClaudeAdapter,
     get_harness,
 )
-from exaforge.swarm.harness.base import add_no_proxy, scrubbed_env
+from exaforge.swarm.harness.base import (
+    ALLOWED_ENV,
+    add_no_proxy,
+    check_env_passthrough,
+    harness_env,
+)
 
 EP = EndpointRef("http://x1000c0s0b0n0.hsn.cm.aurora.alcf.anl.gov:8000", "ergo")
 TASK = AgentTask("item-1", "Do the thing.\nWith {braces} intact.", ("Bash", "Read"))
@@ -44,17 +49,50 @@ def hostile_parent_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "HTTPS_PROXY": "http://proxy.alcf.anl.gov:3128",
         "no_proxy": "localhost,127.0.0.1",
         "HOME": "/home/user",
+        "HF_TOKEN": "hf-secret",
+        "GH_TOKEN": "gh-secret",
+        "AWS_SECRET_ACCESS_KEY": "aws-secret",
+        "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
+        "LD_LIBRARY_PATH": "/opt/aurora/lib",
+        "LC_ALL": "C.UTF-8",
+        "TZ": "America/Chicago",
     }.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("NO_PROXY", raising=False)
 
 
 def assert_no_secret_leaks(env: dict[str, str]) -> None:
-    assert "real-anthropic-secret" not in env.values()
-    assert "argo-secret" not in env.values()
-    assert "ANTHROPIC_AUTH_TOKEN" not in env
-    assert "CLAUDECODE" not in env
+    for secret in (
+        "real-anthropic-secret",
+        "argo-secret",
+        "hf-secret",
+        "gh-secret",
+        "aws-secret",
+        "/tmp/ssh-agent.sock",
+    ):
+        assert secret not in env.values()
+    for name in (
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDECODE",
+        "HF_TOKEN",
+        "GH_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "SSH_AUTH_SOCK",
+        "LD_LIBRARY_PATH",
+    ):
+        assert name not in env, name
     assert env.get("OPENAI_BASE_URL", "").startswith("http://argo") is False
+    assert env["HOME"] != "/home/user"
+    assert env["LC_ALL"] == "C.UTF-8" and env["TZ"] == "America/Chicago"
+
+
+def inherited_keys(env: dict[str, str], adapter_keys: set[str]) -> set[str]:
+    """Keys that are neither allowlisted nor set by the adapter."""
+    return {
+        k
+        for k in env
+        if k not in ALLOWED_ENV and not k.startswith("LC_") and k not in adapter_keys
+    }
 
 
 def assert_proxy_exempt(env: dict[str, str]) -> None:
@@ -65,18 +103,57 @@ def assert_proxy_exempt(env: dict[str, str]) -> None:
 
 
 class TestEnvHelpers:
-    def test_scrub_removes_harness_prefixes_only(self) -> None:
-        env = scrubbed_env(
-            {
-                "OPENAI_X": "1",
-                "ANTHROPIC_Y": "2",
-                "CLAUDE_CODE_Z": "3",
-                "CLAUDECODE": "1",
-                "CODEX_HOME": "h",
-                "PATH": "/bin",
-            }
-        )
-        assert env == {"PATH": "/bin"}
+    def test_allowlist_is_default_deny(self) -> None:
+        parent = {
+            "PATH": "/bin",
+            "LANG": "C",
+            "LC_CTYPE": "C",
+            "TZ": "UTC",
+            "TERM": "xterm",
+            "TMPDIR": "/tmp",
+            "USER": "u",
+            "LOGNAME": "u",
+            "https_proxy": "p",
+            "HTTPS_PROXY": "p",
+            "no_proxy": "n",
+            "NO_PROXY": "n",
+            "http_proxy": "p",
+            "HTTP_PROXY": "p",
+            "HOME": "/home/u",
+            "HF_TOKEN": "t",
+            "GH_TOKEN": "t",
+            "OPENAI_API_KEY": "k",
+            "CLAUDECODE": "1",
+            "SHELL": "/bin/zsh",
+            "PYTHONPATH": "/x",
+            "NCBI_API_KEY": "k",
+        }
+        env = harness_env(parent)
+        assert set(env) == ALLOWED_ENV | {"LC_CTYPE"}
+        assert harness_env(parent, ["NCBI_API_KEY", "UNSET_VAR"])["NCBI_API_KEY"] == "k"
+        assert "UNSET_VAR" not in harness_env(parent, ["UNSET_VAR"])
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "HOME",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDECODE",
+            "CODEX_HOME",
+            "EXAFORGE_SWARM_AGENT",
+        ],
+    )
+    def test_reserved_names_cannot_be_passed_through(self, name: str) -> None:
+        with pytest.raises(ValueError, match="set by the harness adapter"):
+            check_env_passthrough([name])
+
+    def test_bad_names(self) -> None:
+        for bad in ("", "A-B", "1ABC", "A B"):
+            with pytest.raises(ValueError):
+                check_env_passthrough([bad])
+        assert check_env_passthrough(["NCBI_API_KEY", "_X1"]) == ["NCBI_API_KEY", "_X1"]
 
     def test_add_no_proxy_is_idempotent(self) -> None:
         env = {"no_proxy": "a,b"}
@@ -106,6 +183,14 @@ class TestOpenClaude:
         assert env["OPENAI_API_KEY"] == "dummy"
         assert not any(k.startswith("ANTHROPIC_") for k in env)
         assert env["HOME"] == str(tmp_path / "home") and (tmp_path / "home").is_dir()
+        adapter_keys = {
+            "HOME",
+            "CLAUDE_CODE_USE_OPENAI",
+            "OPENAI_BASE_URL",
+            "OPENAI_API_KEY",
+            "OPENAI_MODEL",
+        }
+        assert inherited_keys(env, adapter_keys) == set()
         assert_no_secret_leaks(env)
         assert_proxy_exempt(env)
 
@@ -161,6 +246,25 @@ class TestClaudeCode:
         assert env["HOME"] == str(home) and home.is_dir()
         assert env["CLAUDE_CONFIG_DIR"] == str(home / ".claude")
         assert "CLAUDE_CODE_USE_OPENAI" not in env
+        adapter_keys = {
+            "HOME",
+            "CLAUDE_CONFIG_DIR",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_TELEMETRY",
+            "DISABLE_AUTOUPDATER",
+            "DISABLE_ERROR_REPORTING",
+            "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
+            "ENABLE_TOOL_SEARCH",
+        }
+        assert inherited_keys(env, adapter_keys) == set()
         assert_no_secret_leaks(env)
         assert_proxy_exempt(env)
 
@@ -211,9 +315,11 @@ class TestCodex:
         assert cmd.argv[-1] == "-"  # prompt from stdin
         assert cmd.stdin_path is not None and cmd.stdin_path.read_text() == TASK.prompt
         assert not any(k.startswith("OPENAI_") for k in cmd.env)
+        assert cmd.env["HOME"] == str(tmp_path / "home")
         assert (
-            cmd.env["HOME"] == "/home/user"
-        )  # CODEX_HOME isolates Codex, not the tools
+            inherited_keys(cmd.env, {"HOME", "CODEX_HOME", "EXAFORGE_SWARM_API_KEY"})
+            == set()
+        )
         assert_no_secret_leaks(cmd.env)
         assert_proxy_exempt(cmd.env)
 
@@ -377,6 +483,19 @@ class TestHealthcheck:
         bad.chmod(0o755)
         report = ClaudeCodeAdapter(str(bad)).healthcheck()
         assert not report.ok and "exited 5" in report.message
+
+
+@pytest.mark.parametrize(
+    "adapter", [OpenClaudeAdapter, ClaudeCodeAdapter, CodexAdapter]
+)
+def test_passthrough_reaches_the_harness(
+    adapter: type, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NCBI_API_KEY", "wanted")
+    task = AgentTask("i", "p", ("Bash",), env_passthrough=("NCBI_API_KEY", "NOT_SET"))
+    env = adapter().build_command(task, EP, tmp_path).env
+    assert env["NCBI_API_KEY"] == "wanted" and "NOT_SET" not in env
+    assert "HF_TOKEN" not in env  # only what is named
 
 
 def test_registry() -> None:

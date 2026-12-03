@@ -85,6 +85,13 @@ def run(
     harness_bin: str | None = typer.Option(
         None, "--harness-bin", help="Harness executable (default: looked up on PATH)."
     ),
+    env_passthrough: list[str] | None = typer.Option(
+        None,
+        "--env-passthrough",
+        help="Also pass this environment variable to every agent (repeatable). "
+        "Agents otherwise get only PATH, locale, TZ, TERM, TMPDIR, user and proxy "
+        "variables.",
+    ),
     preflight: bool = typer.Option(
         True,
         "--preflight/--no-preflight",
@@ -129,6 +136,7 @@ def run(
                 "limit": limit,
                 "keep_workdirs": keep_workdirs,
                 "preflight": preflight,
+                "env_passthrough": env_passthrough or [],
             }
         )
     except ValidationError as exc:

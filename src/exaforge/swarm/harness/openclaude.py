@@ -56,20 +56,17 @@ class OpenClaudeAdapter(HarnessAdapter):
         *,
         permission_mode: str = "bypassPermissions",
         bare: bool = True,
-        isolate_home: bool = True,
         api_key: str = DUMMY_API_KEY,
         extra_args: Sequence[str] = (),
     ) -> None:
-        super().__init__(
-            binary, isolate_home=isolate_home, api_key=api_key, extra_args=extra_args
-        )
+        super().__init__(binary, api_key=api_key, extra_args=extra_args)
         self.permission_mode = permission_mode
         self.bare = bare
 
     def build_command(
         self, task: AgentTask, endpoint: EndpointRef, workdir: Path
     ) -> HarnessCommand:
-        env = self.base_env(endpoint, workdir)
+        env = self.base_env(task, endpoint, workdir)
         env.update(
             {
                 "CLAUDE_CODE_USE_OPENAI": "1",

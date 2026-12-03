@@ -34,6 +34,7 @@ from tests.swarm.helpers import (
     marked_processes,
     read_jsonl,
     wait_until,
+    write_echo_bundle,
 )
 
 ENDPOINT = "http://node1.hsn.example:8000"
@@ -121,7 +122,11 @@ async def test_concurrency_is_bounded_by_k(
     log = tmp_path / "fake.log"
     monkeypatch.setenv("FAKE_HARNESS_LOG", str(log))
     runner = make_runner(
-        tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), concurrency=3
+        tmp_path,
+        echo_bundle,
+        OpenClaudeAdapter(fake_harness),
+        concurrency=3,
+        env_passthrough=("FAKE_HARNESS_LOG",),
     )
     start = time.monotonic()
     summary = await runner.run(
@@ -213,7 +218,11 @@ async def test_flaky_harness_succeeds_on_retry(
 ) -> None:
     monkeypatch.setenv("FAKE_HARNESS_STATE", str(tmp_path))
     runner = make_runner(
-        tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), max_retries=2
+        tmp_path,
+        echo_bundle,
+        OpenClaudeAdapter(fake_harness),
+        max_retries=2,
+        env_passthrough=("FAKE_HARNESS_STATE",),
     )
     await runner.run([echo_item("f1", mode="flaky")])
     (record,), quarantine = outputs(runner)
@@ -369,6 +378,7 @@ async def test_kv_admission_bounds_concurrency(
         OpenClaudeAdapter(fake_harness),
         endpoints=[endpoint],
         concurrency=6,
+        env_passthrough=("FAKE_HARNESS_LOG",),
     )
     summary = await runner.run(
         [echo_item(f"i{n}", mode="sleep", sleep=0.3) for n in range(6)]
@@ -411,6 +421,54 @@ async def test_codex_output_through_the_runner(
     assert record["usage"]["total_tokens"] == 1234
 
 
+SECRETS = {
+    "HF_TOKEN": "hf_secret_value",
+    "GH_TOKEN": "ghp_secret_value",
+    "AWS_SECRET_ACCESS_KEY": "aws_secret_value",
+    "MY_SERVICE_API_KEY": "service_secret_value",
+    "ANTHROPIC_AUTH_TOKEN": "anthropic_secret_value",
+    "OPENAI_API_KEY": "openai_secret_value",
+}
+
+
+def seen_by_fake(record: dict) -> dict:
+    workdir = Path(record["attempt_log"][0]["workdir"])
+    return json.loads((workdir / "fake_invocation.json").read_text())
+
+
+@pytest.mark.parametrize(
+    "adapter", [OpenClaudeAdapter, ClaudeCodeAdapter, CodexAdapter]
+)
+async def test_secrets_in_the_runner_env_do_not_reach_the_harness(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: type[HarnessAdapter],
+) -> None:
+    for name, value in SECRETS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("NCBI_API_KEY", "wanted-by-the-task")
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        adapter(fake_harness),
+        keep_workdirs=True,
+        env_passthrough=("NCBI_API_KEY",),
+    )
+    await runner.run([echo_item("e1")])
+    (record,), _ = outputs(runner)
+    assert record["status"] == "ok"
+    env = seen_by_fake(record)["env"]
+    for name, value in SECRETS.items():
+        assert value not in env.values(), name
+    assert "HF_TOKEN" not in env and "GH_TOKEN" not in env
+    assert env["NCBI_API_KEY"] == "wanted-by-the-task"  # passed through by name
+    assert env["LC_ALL"] == "C.UTF-8" and env["PATH"]
+    assert env["HOME"].startswith(str(runner.work_root))  # isolated
+
+
 async def test_the_process_sees_the_adapter_env(
     tmp_path: Path,
     echo_bundle: Path,
@@ -427,7 +485,7 @@ async def test_the_process_sees_the_adapter_env(
     (record,), _ = outputs(runner)
     assert record["status"] == "ok"
     workdir = Path(record["attempt_log"][0]["workdir"])
-    seen = json.loads((workdir / "fake_invocation.json").read_text())
+    seen = seen_by_fake(record)
     env = seen["env"]
     assert (
         env["ANTHROPIC_BASE_URL"] == ENDPOINT and env["ANTHROPIC_MODEL"] == "toy-model"
@@ -439,6 +497,31 @@ async def test_the_process_sees_the_adapter_env(
     assert seen["cwd"] == str(workdir)
     assert "ECHO=w-e1" in seen["prompt"]  # delivered on stdin
     assert seen["argv"][-2:] == ["--tools", "Bash"]
+
+
+async def test_bundle_and_run_passthrough_are_merged(
+    tmp_path: Path, fake_harness: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = write_echo_bundle(
+        tmp_path,
+        agent={"tools": ["Bash"], "timeout_s": 30, "env_passthrough": ["FROM_BUNDLE"]},
+    )
+    monkeypatch.setenv("FROM_BUNDLE", "1")
+    monkeypatch.setenv("FROM_RUN", "2")
+    monkeypatch.setenv("NOT_LISTED", "3")
+    runner = make_runner(
+        tmp_path,
+        bundle,
+        OpenClaudeAdapter(fake_harness),
+        keep_workdirs=True,
+        env_passthrough=("FROM_RUN", "FROM_BUNDLE"),
+    )
+    assert runner.env_passthrough == ("FROM_BUNDLE", "FROM_RUN")
+    await runner.run([echo_item("p1")])
+    (record,), _ = outputs(runner)
+    env = seen_by_fake(record)["env"]
+    assert (env["FROM_BUNDLE"], env["FROM_RUN"]) == ("1", "2")
+    assert "NOT_LISTED" not in env
 
 
 async def test_missing_binary_fails_cleanly(tmp_path: Path, echo_bundle: Path) -> None:
@@ -471,3 +554,8 @@ def test_runner_config_validation() -> None:
         RunnerConfig(timeout_s=0)
     with pytest.raises(ValueError):
         RunnerConfig(max_retries=-1)
+    for reserved in ("HOME", "OPENAI_API_KEY", "CLAUDE_CONFIG_DIR", "EXAFORGE_SWARM_X"):
+        with pytest.raises(ValueError, match="set by the harness adapter"):
+            RunnerConfig(env_passthrough=(reserved,))
+    with pytest.raises(ValueError, match="not a variable name"):
+        RunnerConfig(env_passthrough=("BAD-NAME",))

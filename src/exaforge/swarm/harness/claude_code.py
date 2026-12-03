@@ -17,8 +17,9 @@ the mock saw, and why the settings below are what they are:
 
 * Each agent gets an empty ``HOME`` (and ``CLAUDE_CONFIG_DIR`` inside it):
   no user settings, hooks, plugins, credentials or CLAUDE.md leak in.
-* Inherited ``ANTHROPIC_*``/``CLAUDE*`` variables are scrubbed: with a
-  parent ``ANTHROPIC_AUTH_TOKEN`` the CLI sends it as a Bearer token.
+* Inherited ``ANTHROPIC_*``/``CLAUDE*`` variables never reach it (the env
+  is allowlisted): with a parent ``ANTHROPIC_AUTH_TOKEN`` the CLI sends it
+  as a Bearer token.
 * ``--bare`` is off by default: it limits built-in tools to Bash, Edit and
   Read and silently drops the rest of the allowlist.
 * ``ENABLE_TOOL_SEARCH=false`` exposes exactly the allowlisted tools
@@ -91,17 +92,14 @@ class ClaudeCodeAdapter(HarnessAdapter):
         api_key: str = DUMMY_API_KEY,
         extra_args: Sequence[str] = (),
     ) -> None:
-        # HOME isolation is not optional for Claude Code.
-        super().__init__(
-            binary, isolate_home=True, api_key=api_key, extra_args=extra_args
-        )
+        super().__init__(binary, api_key=api_key, extra_args=extra_args)
         self.permission_mode = permission_mode
         self.bare = bare
 
     def build_command(
         self, task: AgentTask, endpoint: EndpointRef, workdir: Path
     ) -> HarnessCommand:
-        env = self.base_env(endpoint, workdir)
+        env = self.base_env(task, endpoint, workdir)
         env.update({var: endpoint.model for var in _MODEL_VARS})
         env.update(_QUIET_VARS)
         env.update(

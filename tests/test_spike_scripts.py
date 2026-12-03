@@ -191,6 +191,23 @@ class TestBadSettings:
         assert r.returncode == 1
         assert "FATAL: 4 instances x 4 tiles" in r.stdout
 
+    def test_tiles_must_match_parallel_layout(self, tmp_path: Path) -> None:
+        ergo = str(ERGO)
+        for bad in ({"TILES_PER_INSTANCE": "2"},  # gpt-oss is TP=4
+                    {"INSTANCES_PER_NODE": "2", "TILES_PER_INSTANCE": "6"},
+                    {"ENV_FILE": ergo, "TILES_PER_INSTANCE": "8"},  # TP=4 x PP=3
+                    {"VLLM_ARGS": "--enforce-eager"},  # TP=1 on 4 tiles
+                    {"VLLM_ARGS": "-tp x"}):
+            r = _dry_run(tmp_path, nodes=1, **bad)
+            assert r.returncode == 1, bad
+            assert "FATAL: VLLM_ARGS" in r.stdout, bad
+        for good in ({"VLLM_ARGS": "-tp 2 --pipeline_parallel_size=2"},
+                     {"VLLM_ARGS": "--tensor-parallel-size=4 -dp 2",
+                      "INSTANCES_PER_NODE": "1", "TILES_PER_INSTANCE": "8"},
+                     {"VLLM_ARGS": "--enforce-eager", "TILES_PER_INSTANCE": "1"}):
+            r = _dry_run(tmp_path, nodes=1, **good)
+            assert r.returncode == 0, (good, r.stdout + r.stderr)
+
     def test_port_range_must_fit(self, tmp_path: Path) -> None:
         # gpt-oss: 3 instances, so ports PORT_START .. PORT_START+2.
         for bad in ("abc", "0", "08000", "65534", "123456", "80 00"):

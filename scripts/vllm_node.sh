@@ -13,7 +13,8 @@
 # gpt-oss.env), sourced right before serving so that its exports reach vLLM and
 # override the common environment below.  A preset sets MODEL_DIR,
 # SERVED_MODEL_NAME, INSTANCES_PER_NODE, TILES_PER_INSTANCE, VLLM_ARGS
-# (whitespace-separated, no argument may contain spaces) and optionally
+# (whitespace-separated, no argument may contain spaces; its TP x PP x DP must
+# equal TILES_PER_INSTANCE) and optionally
 # NUMA (socket0 | none; default socket0), PREWARM (harmony | none; default
 # harmony) and PORT_START (default 8000).  FRAMEWORKS_MODULE and HEALTH_TIMEOUT
 # come from the job script.  DRY_RUN=1 checks the preset, prints the plan (one
@@ -73,6 +74,21 @@ case ${PREWARM:=harmony} in
   *) fail "PREWARM must be harmony or none, not '$PREWARM'" ;;
 esac
 read -r -d '' -a ARGS <<<"$VLLM_ARGS"  # split on any whitespace, no globbing
+# Each instance must ask vLLM for exactly its tiles: TP x PP x DP (each default 1).
+TP=1 PP=1 DP=1
+for ((i = 0; i < ${#ARGS[@]}; i++)); do
+  a=${ARGS[i]} v=${ARGS[i + 1]}
+  case $a in *=*) v=${a#*=} a=${a%%=*} ;; esac
+  case ${a//_/-} in
+    --tensor-parallel-size|-tp) TP=$v ;;
+    --pipeline-parallel-size|-pp) PP=$v ;;
+    --data-parallel-size|-dp) DP=$v ;;
+  esac
+done
+[[ $TP =~ ^[1-9][0-9]*$ && $PP =~ ^[1-9][0-9]*$ && $DP =~ ^[1-9][0-9]*$ ]] ||
+  fail "VLLM_ARGS has a non-integer parallel size (TP=$TP PP=$PP DP=$DP)"
+[ $((TP * PP * DP)) -eq "$T" ] ||
+  fail "VLLM_ARGS asks for TP=$TP x PP=$PP x DP=$DP = $((TP * PP * DP)) tiles per instance, but TILES_PER_INSTANCE=$T"
 
 if [ -n "$DRY_RUN" ]; then
   echo "preset: $ENV_FILE"

@@ -259,7 +259,7 @@ preset, `ENV_FILE`, in `scripts/presets/` (default `gpt-oss.env`):
 |---|---|
 | `MODEL_DIR`, `SERVED_MODEL_NAME` | Weights, and the model name clients send |
 | `INSTANCES_PER_NODE`, `TILES_PER_INSTANCE` | Layout: instance *k* gets tiles *kT* to *kT+T-1* and port `PORT_START`+*k* (default 8000) |
-| `VLLM_ARGS` | The rest of `vllm serve`, including TP/PP (no argument may contain spaces) |
+| `VLLM_ARGS` | The rest of `vllm serve`; its TP x PP x DP must equal `TILES_PER_INSTANCE` (no argument may contain spaces) |
 | `NUMA` (`socket0`/`none`), `PREWARM` (`harmony`/`none`) | As the Aegis fields of the same name |
 | `SMOKE_ARGS`, `HEALTH_TIMEOUT`, `FRAMEWORKS_MODULE` | Probe flags, startup wait, software stack |
 | `SPIKE_TAG` | Run directory `local_runs/spike_<tag>_<jobid>/` (`c16` for gpt-oss, `ergo`) |

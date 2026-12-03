@@ -6,10 +6,17 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import httpx
 import pytest
+import respx
 from pydantic import ValidationError
 
-from exaforge.swarm.endpoints import load_endpoints, normalize_url
+from exaforge.swarm.endpoints import (
+    fetch_served_models,
+    load_endpoints,
+    normalize_url,
+    parse_models,
+)
 from exaforge.swarm.scheduler import (
     AdmissionError,
     KVCapacity,
@@ -78,6 +85,13 @@ class TestCapacityMath:
         assert cap.bytes_per_token == 128 * KiB
         assert cap.sequence_bytes(8192) == GiB
         assert cap.max_agents(8192) == int(64 * 0.9)
+
+    def test_unknown_max_context(self) -> None:
+        cap = KVCapacity(kv_pool_bytes="136GiB", kv_bytes_per_token="64KiB")
+        assert cap.max_context_tokens is None
+        assert cap.sequence_bytes(16384) == GiB  # an explicit context needs no cap
+        with pytest.raises(ValueError, match="max_context_tokens is unknown"):
+            cap.sequence_bytes()
 
     def test_exactly_one_rate(self) -> None:
         with pytest.raises(ValidationError):
@@ -356,6 +370,54 @@ endpoints:
         with pytest.raises(ValidationError):
             load_endpoints(path)
 
+    def test_capacity_without_max_context_loads(self, tmp_path: Path) -> None:
+        path = tmp_path / "endpoints.yaml"
+        path.write_text(
+            "capacity: {kv_pool_bytes: 136GiB, kv_bytes_per_token: 64KiB}\n"
+            "endpoints: [node1:8000]\n"
+        )
+        (ep,) = load_endpoints(path, model="ergo").endpoints
+        assert ep.capacity is not None and ep.capacity.max_context_tokens is None
+
     def test_normalize_url(self) -> None:
         assert normalize_url(" host:1 ") == "http://host:1"
         assert normalize_url("https://host:1/v1") == "https://host:1"
+
+
+VLLM_MODELS = {
+    "object": "list",
+    "data": [
+        {
+            "id": "ergo",
+            "object": "model",
+            "owned_by": "vllm",
+            "root": "/models/ergo",
+            "parent": None,
+            "max_model_len": 131072,
+            "permission": [],
+        },
+        {"id": "ergo-lora", "object": "model", "parent": "ergo", "max_model_len": 0},
+        {"object": "model"},
+    ],
+}
+
+
+def test_parse_models() -> None:
+    assert parse_models(VLLM_MODELS) == {"ergo": 131072, "ergo-lora": None}
+    assert parse_models({"data": [{"id": "m"}]}) == {"m": None}  # not vLLM
+    assert parse_models({"data": [{"id": "m", "max_model_len": True}]}) == {"m": None}
+    assert parse_models([]) == {} and parse_models({"data": "x"}) == {}
+
+
+@respx.mock
+async def test_fetch_served_models() -> None:
+    respx.get("http://node1:8000/v1/models").mock(
+        return_value=httpx.Response(200, json=VLLM_MODELS)
+    )
+    assert await fetch_served_models("http://node1:8000") == {
+        "ergo": 131072,
+        "ergo-lora": None,
+    }
+    respx.get("http://node2:8000/v1/models").mock(return_value=httpx.Response(404))
+    with pytest.raises(httpx.HTTPStatusError):
+        await fetch_served_models("http://node2:8000")

@@ -16,7 +16,7 @@ from pydantic import ValidationError
 
 from exaforge.config import MonitorConfig
 from exaforge.monitor import Monitor
-from exaforge.swarm.endpoints import discover_model, load_endpoints, probe_health
+from exaforge.swarm.endpoints import fetch_served_models, load_endpoints, probe_health
 from exaforge.swarm.harness import get_harness
 from exaforge.swarm.job import SwarmJob
 from exaforge.swarm.placement.base import Placement, SwarmSetupError
@@ -85,6 +85,7 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
             f"Served model name unknown for {unknown}: pass --model or set `model:` "
             "in an endpoints YAML"
         )
+    fill_max_context(endpoints)
 
     config = job.runner_config(task.manifest)
     for ep in endpoints:
@@ -119,9 +120,29 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
     return runner
 
 
+def fill_max_context(endpoints: list[SwarmEndpoint]) -> None:
+    """Give every KV capacity model a ``max_context_tokens``: the one set
+    in the endpoints file, else the endpoint's ``max_model_len``."""
+    for ep in endpoints:
+        if ep.capacity is None or ep.capacity.max_context_tokens is not None:
+            continue
+        if ep.max_model_len is None:
+            raise SwarmSetupError(
+                f"max_context_tokens is unknown for {ep.url}: set "
+                "capacity.max_context_tokens in the endpoints file, or run with "
+                "preflight on so it is read from GET /v1/models (max_model_len)"
+            )
+        ep.capacity = ep.capacity.model_copy(
+            update={"max_context_tokens": ep.max_model_len}
+        )
+        logger.info(
+            "%s: max_context_tokens = %d (max_model_len)", ep.url, ep.max_model_len
+        )
+
+
 async def preflight(endpoints: list[SwarmEndpoint]) -> None:
-    """Drop endpoints that fail ``/health``; fill unknown model names from
-    ``/v1/models``."""
+    """Drop endpoints that fail ``/health``; then read ``/v1/models`` on the
+    rest for the model name (if none was given) and its ``max_model_len``."""
     await probe_health(endpoints)
     down = [ep.url for ep in endpoints if not ep.healthy]
     if down:
@@ -135,15 +156,24 @@ async def preflight(endpoints: list[SwarmEndpoint]) -> None:
             "vLLM instances up and reachable from this node? (--no-preflight "
             "skips this check)"
         )
-    for ep in healthy:
-        if ep.model:
-            continue
-        try:
-            ep.model = await discover_model(ep.url) or ""
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            logger.warning("could not read %s/v1/models: %s", ep.url, exc)
-        if ep.model:
-            logger.info("served model at %s: %s", ep.url, ep.model)
+    await asyncio.gather(*(_read_models(ep) for ep in healthy))
+
+
+async def _read_models(ep: SwarmEndpoint) -> None:
+    try:
+        served = await fetch_served_models(ep.url)
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("could not read %s/v1/models: %s", ep.url, exc)
+        return
+    if not ep.model and served:
+        ep.model = next(iter(served))
+        logger.info("served model at %s: %s", ep.url, ep.model)
+    if served and ep.model not in served:
+        raise SwarmSetupError(
+            f"{ep.url} serves {sorted(served)}, not {ep.model!r}: check --model or "
+            "`model:` in the endpoints file"
+        )
+    ep.max_model_len = served.get(ep.model)
 
 
 def run_until_signalled(coro: Coroutine[Any, Any, T]) -> T:

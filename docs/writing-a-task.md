@@ -125,7 +125,7 @@ Each record runs as one agent: a harness process in its own process group, with 
 - **Wall clock** (`timeout_s`): on expiry the agent's process group gets SIGTERM, then SIGKILL. Every attempt ends by killing whatever the agent left behind: its process group, plus every process carrying the attempt's `EXAFORGE_SWARM_AGENT` marker in its environment (which catches `setsid` children).
 - **Tokens** (`max_tokens`): checked against the usage the harness reports when it exits. Harnesses do not stream usage to the runner, so this flags an over-budget agent rather than stopping it mid-run. OpenClaude reports no usage against vLLM today, so for it only the wall clock applies.
 - **Retries** (`max_retries`): for `timeout`, `failed` (crash, non-zero exit, harness-reported error) and `malformed` (no parseable harness output). `invalid` answers and `budget_exceeded` are final.
-- **KV admission** (`expected_context_tokens`): an agent starts only when an endpoint's KV budget has room for this much context. The default is the endpoint's maximum context (see the README).
+- **KV admission** (`expected_context_tokens`): an agent starts only when an endpoint's KV budget has room for this much context. The default is the endpoint's maximum context: `max_context_tokens` from the endpoints file, or else the served model's `max_model_len`, which preflight reads from `GET /v1/models` (see the README).
 
 Every record ends as **exactly one line** in one of two files in `--out`:
 

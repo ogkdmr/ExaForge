@@ -74,7 +74,9 @@ class KVCapacity(BaseModel):
     Byte fields accept integers or strings with units (``136GiB``,
     ``64KiB``, ``96MiB``).  Give either ``kv_bytes_per_token`` (measured,
     model-specific: Ergo is about 64 KiB/token plus ~96 MiB per sequence)
-    or ``dense`` (plain dense-attention estimate).
+    or ``dense`` (plain dense-attention estimate).  ``max_context_tokens``
+    may be left out: preflight then fills it from the endpoint's
+    ``max_model_len`` (``GET /v1/models``).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -83,7 +85,7 @@ class KVCapacity(BaseModel):
     kv_bytes_per_token: ByteSize | None = None
     dense: DenseKV | None = None
     per_sequence_bytes: ByteSize = ByteSize(0)
-    max_context_tokens: int = Field(gt=0)
+    max_context_tokens: int | None = Field(default=None, gt=0)
     safety_factor: float = Field(default=0.9, gt=0, le=1)
 
     @model_validator(mode="after")
@@ -107,9 +109,16 @@ class KVCapacity(BaseModel):
     def sequence_bytes(self, context_tokens: int | None = None) -> int:
         """KV bytes one agent holds at *context_tokens* (default and cap:
         ``max_context_tokens``)."""
-        tokens = self.max_context_tokens
-        if context_tokens is not None:
-            tokens = min(context_tokens, self.max_context_tokens)
+        limit = self.max_context_tokens
+        if context_tokens is None:
+            if limit is None:
+                raise ValueError(
+                    "max_context_tokens is unknown: set it in the endpoints file "
+                    "or let preflight read max_model_len from /v1/models"
+                )
+            tokens = limit
+        else:
+            tokens = context_tokens if limit is None else min(context_tokens, limit)
         return int(self.per_sequence_bytes) + tokens * self.bytes_per_token
 
     def max_agents(self, context_tokens: int | None = None) -> int:
@@ -191,6 +200,8 @@ class SwarmEndpoint:
     url: str
     model: str
     capacity: KVCapacity | None = None
+    #: The served model's context limit, from ``GET /v1/models`` (preflight).
+    max_model_len: int | None = None
     healthy: bool = True
     active: int = 0
     reserved_bytes: int = 0
@@ -417,6 +428,7 @@ class Scheduler:
                 "admitted": ep.admitted,
                 "active": ep.active,
                 "peak_active": ep.peak_active,
+                "max_model_len": ep.max_model_len,
             }
             if ep.capacity is not None:
                 budget = ep.capacity.budget_bytes

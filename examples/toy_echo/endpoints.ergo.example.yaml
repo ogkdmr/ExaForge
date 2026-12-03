@@ -9,7 +9,8 @@ capacity:                      # applies to every endpoint below unless overridd
   kv_bytes_per_token: 64KiB    # Ergo; for a plain dense model use
                                #   dense: {num_layers: L, num_kv_heads: H, head_dim: D, dtype_bytes: 2}
   per_sequence_bytes: 96MiB    # fixed per-sequence state (Ergo)
-  max_context_tokens: 131072   # set to the instance's --max-model-len
+  # max_context_tokens: 131072 # default: the instance's max_model_len, read from
+                               # GET /v1/models at preflight
   safety_factor: 0.9           # admit while reserved KV <= pool x 0.9
 
 metrics:                       # live signal from <endpoint>/metrics (optional)

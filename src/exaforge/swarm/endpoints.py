@@ -11,7 +11,7 @@ the KV capacity model used for admission, and the live-metrics settings::
       kv_bytes_per_token: 64KiB    # or dense: {num_layers, num_kv_heads,
                                    #            head_dim, dtype_bytes}
       per_sequence_bytes: 96MiB
-      max_context_tokens: 131072
+      max_context_tokens: 131072   # optional: default is max_model_len from /v1/models
       safety_factor: 0.9
     metrics: {enabled: true, interval_s: 10, max_kv_usage: 0.9}
     endpoints:
@@ -120,10 +120,24 @@ async def probe_health(endpoints: list[SwarmEndpoint], timeout: float = 10.0) ->
         ep.healthy = health.get(ep.url, False)
 
 
-async def discover_model(url: str, timeout: float = 10.0) -> str | None:
-    """The first model ID served at ``<url>/v1/models`` (``None`` if none)."""
+def parse_models(payload: Any) -> dict[str, int | None]:
+    """A ``/v1/models`` response -> ``{model id: max_model_len}`` in the
+    order served (``None`` where the server reports no context limit; vLLM
+    reports ``max_model_len`` for every model)."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    served: dict[str, int | None] = {}
+    for entry in data if isinstance(data, list) else []:
+        if isinstance(entry, dict) and entry.get("id"):
+            limit = entry.get("max_model_len")
+            ok = isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+            served[str(entry["id"])] = limit if ok else None
+    return served
+
+
+async def fetch_served_models(url: str, timeout: float = 10.0) -> dict[str, int | None]:
+    """``GET <url>/v1/models``, parsed by :func:`parse_models` (proxy
+    variables ignored)."""
     async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
         resp = await client.get(f"{url}/v1/models")
         resp.raise_for_status()
-        data = resp.json().get("data") or []
-    return str(data[0]["id"]) if data else None
+        return parse_models(resp.json())

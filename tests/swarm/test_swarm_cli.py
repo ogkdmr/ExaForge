@@ -118,6 +118,7 @@ def test_endpoints_yaml_with_kv_capacity(tmp_path: Path, fake_harness: str) -> N
     spec = yaml.safe_load((TOY / "endpoints.ergo.example.yaml").read_text())
     spec["endpoints"] = ["x1000c0s0b0n0.hsn.example:8000"]
     spec["metrics"]["enabled"] = False  # nothing to scrape in a test
+    spec["capacity"]["max_context_tokens"] = 131072  # no preflight to read it
     path = tmp_path / "endpoints.yaml"
     path.write_text(yaml.safe_dump(spec))
     result = swarm_run(
@@ -301,11 +302,11 @@ def test_preflight_excludes_down_endpoints_and_discovers_the_model(
         for ep in endpoints:
             ep.healthy = "s0b0" in ep.url
 
-    async def discover(url: str, timeout: float = 10.0) -> str:
-        return "discovered-model"
+    async def served(url: str, timeout: float = 10.0) -> dict[str, int | None]:
+        return {"discovered-model": 65536, "other-model": 4096}
 
     monkeypatch.setattr(local, "probe_health", probe)
-    monkeypatch.setattr(local, "discover_model", discover)
+    monkeypatch.setattr(local, "fetch_served_models", served)
     result = swarm_run(
         tmp_path,
         "--endpoints",
@@ -321,6 +322,105 @@ def test_preflight_excludes_down_endpoints_and_discovers_the_model(
     results = read_jsonl(tmp_path / "out" / "results.jsonl")
     assert {r["endpoint"] for r in results} == {"http://x1000c0s0b0n0.hsn.example:8000"}
     assert {r["model"] for r in results} == {"discovered-model"}
+    summary = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert summary["scheduler"]["endpoints"][0]["max_model_len"] == 65536
+
+
+def _fake_endpoint_checks(monkeypatch: pytest.MonkeyPatch, served: dict) -> None:
+    import exaforge.swarm.placement.local as local
+
+    async def probe(endpoints: list[SwarmEndpoint], timeout: float = 10.0) -> None:
+        for ep in endpoints:
+            ep.healthy = True
+
+    async def models(url: str, timeout: float = 10.0) -> dict[str, int | None]:
+        return served
+
+    monkeypatch.setattr(local, "probe_health", probe)
+    monkeypatch.setattr(local, "fetch_served_models", models)
+
+
+def _capacity_yaml(tmp_path: Path, **capacity: object) -> Path:
+    spec = {
+        "model": "ergo",
+        "capacity": {
+            "kv_pool_bytes": "136GiB",
+            "kv_bytes_per_token": "64KiB",
+            "per_sequence_bytes": "96MiB",
+            "safety_factor": 1.0,
+            **capacity,
+        },
+        "endpoints": ["x1000c0s0b0n0.hsn.example:8000"],
+    }
+    path = tmp_path / "endpoints.yaml"
+    path.write_text(yaml.safe_dump(spec))
+    return path
+
+
+def test_max_context_comes_from_v1_models_when_unset(
+    tmp_path: Path, fake_harness: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from exaforge.swarm.job import SwarmJob
+    from exaforge.swarm.placement.local import prepare_runner
+
+    _fake_endpoint_checks(monkeypatch, {"ergo": 131072})
+    job = SwarmJob(
+        bundle=TOY,
+        items=TOY / "items.jsonl",
+        endpoints=_capacity_yaml(tmp_path),
+        harness="openclaude",
+        harness_bin=fake_harness,
+        out_dir=tmp_path / "out",
+    )
+    (ep,) = prepare_runner(job).scheduler.endpoints
+    assert ep.max_model_len == 131072
+    assert ep.capacity is not None and ep.capacity.max_context_tokens == 131072
+    assert ep.capacity.max_agents(131072) == 16  # the Ergo number
+
+    # A value in the endpoints file wins over max_model_len.
+    job.endpoints = _capacity_yaml(tmp_path, max_context_tokens=16384)
+    (ep,) = prepare_runner(job).scheduler.endpoints
+    assert ep.capacity is not None and ep.capacity.max_context_tokens == 16384
+
+
+def test_unknown_max_context_without_preflight(
+    tmp_path: Path, fake_harness: str
+) -> None:
+    result = swarm_run(
+        tmp_path,
+        "--endpoints",
+        str(_capacity_yaml(tmp_path)),
+        "--harness",
+        "openclaude",
+        "--harness-bin",
+        fake_harness,
+        "--no-preflight",
+    )
+    assert result.exit_code == 2
+    assert "max_context_tokens is unknown" in " ".join(result.output.split())
+
+
+def test_model_not_served_by_the_endpoint(
+    tmp_path: Path,
+    endpoints_txt: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_endpoint_checks(monkeypatch, {"openai/gpt-oss-120b": 131072})
+    result = swarm_run(
+        tmp_path,
+        "--endpoints",
+        str(endpoints_txt),
+        "--harness",
+        "openclaude",
+        "--harness-bin",
+        fake_harness,
+        "--model",
+        "ergo",
+    )
+    assert result.exit_code == 2
+    output = " ".join(result.output.split())  # undo the console's line wrapping
+    assert "serves ['openai/gpt-oss-120b'], not 'ergo'" in output
 
 
 def test_preflight_with_no_live_endpoint(

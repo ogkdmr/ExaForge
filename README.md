@@ -135,7 +135,7 @@ capacity:
   kv_pool_bytes: 136GiB        # KV pool per endpoint
   kv_bytes_per_token: 64KiB    # model-specific; or dense: {num_layers, num_kv_heads, head_dim, dtype_bytes}
   per_sequence_bytes: 96MiB    # fixed per-sequence state
-  max_context_tokens: 131072
+  max_context_tokens: 131072   # optional: default is max_model_len from /v1/models
   safety_factor: 0.9
 metrics: {enabled: true, interval_s: 10, max_kv_usage: 0.9}
 endpoints:
@@ -152,8 +152,10 @@ endpoint whose `vllm:kv_cache_usage_perc` reaches `max_kv_usage`, or whose
 `vllm:num_preemptions_total` grew since the last sample, takes no new agents
 until it recovers. Without a capacity model only `-k` limits concurrency. By
 default the run first checks `GET /health` on every endpoint, drops dead ones,
-and reads the model name from `/v1/models` if none was given
-(`--no-preflight` skips this).
+and reads `GET /v1/models`: the model name if none was given, and the served
+model's `max_model_len`, which becomes `max_context_tokens` when the endpoints
+file leaves it out. A model the endpoint does not serve stops the run
+(`--no-preflight` skips these checks; then `max_context_tokens` must be set).
 
 **Output** (`--out`): `results.jsonl` (validated results), `quarantine.jsonl`
 (everything else, with the raw output), `summary.json`, `monitor.jsonl` and

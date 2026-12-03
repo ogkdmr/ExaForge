@@ -70,7 +70,7 @@ case ${PREWARM:=harmony} in
   harmony|none) ;;
   *) fail "PREWARM must be harmony or none, not '$PREWARM'" ;;
 esac
-read -r -a ARGS <<<"$VLLM_ARGS"  # word-split without globbing
+read -r -d '' -a ARGS <<<"$VLLM_ARGS"  # split on any whitespace, no globbing
 
 if [ -n "$DRY_RUN" ]; then
   echo "preset: $ENV_FILE"

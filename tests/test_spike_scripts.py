@@ -114,6 +114,14 @@ class TestGptOssDefault:
         dirs = {argv[argv.index("serve") + 1] for _, argv in instances.values()}
         assert dirs == {"/lus/x"}
 
+    def test_vllm_args_may_span_lines(self, tmp_path: Path) -> None:
+        args = "--tensor-parallel-size 4\n--enforce-eager\n  --max-model-len 8192"
+        r = _dry_run(tmp_path, nodes=1, VLLM_ARGS=args)
+        assert r.returncode == 0, r.stdout + r.stderr
+        _, argv = _instances(r.stdout)[0]
+        assert argv[-5:] == ["--tensor-parallel-size", "4", "--enforce-eager",
+                             "--max-model-len", "8192"]
+
     def test_dry_run_writes_nothing(self, tmp_path: Path) -> None:
         assert _dry_run(tmp_path, nodes=1).returncode == 0
         assert not (REPO / "local_runs" / f"spike_c16_{RUN}").exists()

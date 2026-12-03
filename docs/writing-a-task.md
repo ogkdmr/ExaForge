@@ -1,20 +1,187 @@
 # Writing a task
 
-A *task* is the workload-specific part of an ExaForge run: how one input item becomes a prompt, and how the model's answer becomes an output record. Everything else (endpoints, concurrency, retries, checkpointing, output) is shared machinery. You do not edit ExaForge to add a task: you bring a folder.
+A *task* is the workload-specific part of a run: how one input record becomes work for a model, and how the model's answer becomes an output record. Everything else (endpoints, scheduling, concurrency, retries, budgets, output files) is shared machinery. You never edit ExaForge to add a task: you bring a folder.
 
-> Status: this page documents the task interface that exists today (the `custom` task type, used by `exaforge run`). A manifest-based task *bundle* for the agent-swarm launcher (prompt template, JSON Schema, tools and resource settings declared in a `task.yaml`) is planned; see `plans/swarm.md`. The folder layout below is designed to grow into it.
+ExaForge runs two kinds of tasks:
 
-## A task folder
+- **Swarm task bundles** (`exaforge swarm run`): one headless coding agent (OpenClaude, Claude Code, Codex) per input record, with tools, against vLLM endpoints. Most of this page.
+- **Batch tasks** (`exaforge run`): one chat completion per record. See [Batch tasks](#batch-tasks-exaforge-run) at the end.
+
+## Swarm task bundles
+
+A bundle is a self-contained folder with a `task.yaml` manifest:
 
 ```
 my_task/
-  task.py            # your BaseTask subclass
-  configs/run.yaml   # an ExaForge config that points at it
-  test_my_task.py    # optional tests (pytest)
-  prompts/, data/    # anything else your task needs
+  task.yaml        # the manifest (required)
+  prompt.md        # the prompt template
+  schema.json      # optional: JSON Schema the answer must satisfy
+  task.py          # optional: a SwarmTask subclass named by entry_point
+  items.jsonl      # input records (passed with --items; may live anywhere)
+  ...              # anything else your task needs
 ```
 
-## 1. Implement `BaseTask`
+Run it on one node against running vLLM endpoints:
+
+```bash
+exaforge swarm run --bundle my_task --items my_task/items.jsonl \
+    --endpoints aegis_endpoints.txt --model <served-model-name> \
+    --harness openclaude -k 16 --out /tmp/my_task_out
+```
+
+### The manifest
+
+```yaml
+name: my_task                  # required
+description: One line on what an agent does.
+
+prompt:
+  template: prompt.md          # relative to the bundle; ~ and $VARS are expanded
+  fields:                      # {placeholder} -> field of the input record
+    PDB_ID: id
+
+input:
+  id_field: id                 # unique ID of each record (default: id)
+
+output:
+  schema: schema.json          # optional; see "Answers and validation"
+  pass_schema_to_harness: false
+
+agent:
+  tools: [Bash]                # tool allowlist, in the harness's tool names
+  timeout_s: 1800              # wall-clock budget per attempt
+  max_tokens: 400000           # token budget per attempt (harness-reported)
+  max_retries: 1               # retries after a timeout, crash or unparseable output
+  expected_context_tokens: 65536   # per-agent KV estimate used for admission
+
+egress:
+  hosts: [data.rcsb.org]       # external hosts the agents call (recorded for the
+                               # egress gateway; not enforced yet)
+
+harness_options:               # per-harness adapter options (see below)
+  claude_code: {permission_mode: dontAsk}
+
+entry_point: task:MyTask       # optional custom code, "module:Class" in the bundle
+params: {}                     # free-form settings for custom code
+```
+
+Unknown keys are errors, so a typo (`timout_s`) stops the run instead of being ignored. Only `name` and `prompt.template` are required. `exaforge swarm run` flags (`--timeout`, `--max-tokens`, `--max-retries`) override the `agent` values for one run.
+
+### Prompt templates
+
+The template is plain text. Each placeholder declared in `prompt.fields` is written `{NAME}` in the template and replaced by the record's mapped field. Strings are inserted as they are, dicts and lists as JSON, a missing or null field fails that record with `render_error`. **Nothing else in the template is interpreted**, so JSON examples and other braces need no escaping:
+
+```
+# Task: find the CDS for PDB entry {PDB_ID}
+Use data.rcsb.org/rest/v1/core/polymer_entity/{PDB_ID}/{entity_id} ...
+Reply with: {"pdb_id": "{PDB_ID}", "entities": [...]}
+```
+
+With `fields: {PDB_ID: id}`, both `{PDB_ID}` are filled, while `{entity_id}` and the JSON braces stay as written. A placeholder declared in `fields` but absent from the template is an error when the bundle loads. The rendered prompt goes to the harness on stdin.
+
+### Answers and validation
+
+The agent's final answer is the harness's final message (or its structured output, if it returned one).
+
+- **With `output.schema`**, the answer must be JSON: the whole message, the last fenced code block that parses, or the outermost `{...}`/`[...]` span. It is validated against the schema.
+- **Without a schema**, the answer text is the result.
+
+Validation uses a small built-in validator, because `jsonschema` is not an ExaForge dependency. It supports `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `anyOf`, `oneOf`, `allOf`, local `$ref` with `$defs`/`definitions`, and ignores annotations (`title`, `description`, `$schema`, `format`, ...). A schema that uses any other keyword is **rejected when the bundle loads**, so validation is never skipped silently.
+
+`pass_schema_to_harness: true` also hands the schema to the harness (`--json-schema` for OpenClaude and Claude Code, `--output-schema` for Codex) for structured output. Whether that works against vLLM is unverified, so the default is off: ask for JSON in the prompt instead.
+
+### Custom code
+
+To change how prompts are built or answers checked, subclass `SwarmTask`, or `TemplateSwarmTask` to keep the template and schema handling, and name the class in `entry_point`. The module is loaded from the bundle folder under a unique name, and the folder is put on `sys.path` for sibling imports.
+
+```python
+from exaforge.swarm.task import TemplateSwarmTask, Validation
+
+class MyTask(TemplateSwarmTask):
+    def validate_result(self, raw, item):
+        checked = super().validate_result(raw, item)       # JSON + schema
+        if checked.ok and checked.result["pdb_id"] != item["id"]:
+            return Validation.invalid("answered for the wrong entry", result=checked.result)
+        return checked
+```
+
+The interface (`exaforge.swarm.task.SwarmTask`):
+
+| Method | Default | Purpose |
+|---|---|---|
+| `item_id(item) -> str` | `item[input.id_field]` | Unique ID used for output and resume |
+| `render_prompt(item) -> str` | (abstract) | The agent's prompt |
+| `validate_result(raw, item) -> Validation` | (abstract) | `Validation.valid(result)` or `Validation.invalid(*errors, result=...)` |
+| `harness_schema() -> dict \| None` | `None` | Schema handed to the harness |
+
+`self.manifest` (the parsed `task.yaml`, including `params`) and `self.bundle_dir` are available to subclasses.
+
+### Budgets, retries and outcomes
+
+Each record runs as one agent: a harness process in its own process group, with its own workdir (prompt, output, an isolated home) in node-local temp space.
+
+- **Wall clock** (`timeout_s`): on expiry the agent's process group gets SIGTERM, then SIGKILL. Every attempt ends by killing whatever the agent left behind: its process group, plus every process carrying the attempt's `EXAFORGE_SWARM_AGENT` marker in its environment (which catches `setsid` children).
+- **Tokens** (`max_tokens`): checked against the usage the harness reports when it exits. Harnesses do not stream usage to the runner, so this flags an over-budget agent rather than stopping it mid-run. OpenClaude reports no usage against vLLM today, so for it only the wall clock applies.
+- **Retries** (`max_retries`): for `timeout`, `failed` (crash, non-zero exit, harness-reported error) and `malformed` (no parseable harness output). `invalid` answers and `budget_exceeded` are final.
+- **KV admission** (`expected_context_tokens`): an agent starts only when an endpoint's KV budget has room for this much context. The default is the endpoint's maximum context (see the README).
+
+Every record ends as **exactly one line** in one of two files in `--out`:
+
+| File | Holds |
+|---|---|
+| `results.jsonl` | `status: ok`: the validated `result`, plus `endpoint`, `model`, `usage`, `num_turns`, `attempt_log` |
+| `quarantine.jsonl` | Everything else, never dropped: `status` (`invalid`, `failed`, `timeout`, `malformed`, `budget_exceeded`, `render_error`, `admission_error`, `bad_input`), `reason`, the raw `stdout`, the `stderr_tail`, the parsed answer and validation `errors` |
+
+`summary.json` has the counts, p50/p95 task time and per-endpoint scheduler statistics, and `job-<run_id>.yaml` records the exact job. Re-running the same command resumes: records already in `results.jsonl` are skipped, and quarantined ones are tried again.
+
+### Tools and harness options
+
+`agent.tools` uses the harness's own tool names (`Bash`, `Read`, `Edit`, `WebFetch`, ...). Agents usually reach external APIs with `curl`/`python` through `Bash`.
+
+| Harness | Tools | `harness_options` |
+|---|---|---|
+| `openclaude` | allowlist via `--tools`; `--bare` keeps only Bash, Edit, Read | `permission_mode` (`bypassPermissions`), `bare` (`true`), `isolate_home` (`true`), `api_key`, `extra_args` |
+| `claude_code` | allowlist via `--tools` and `--allowedTools` | `permission_mode` (`dontAsk`), `bare` (`false`), `api_key`, `extra_args` |
+| `codex` | not applied: Codex always has its shell tool | `sandbox` (`workspace-write`), `network_access` (`true`), `wire_api` (`responses`), `api_key`, `extra_args` |
+
+With an isolated home the agent's `~` is its workdir: user dotfiles and user-site Python packages are not visible to its tools.
+
+### Worked example: `examples/toy_echo`
+
+Each agent reverses one word with its Bash tool and answers in JSON. It is the smallest task that exercises the whole path: a tool call, a JSON answer, schema validation, and a custom check.
+
+- `task.yaml` declares the `{id}` and `{word}` placeholders, `schema.json`, `tools: [Bash]`, budgets, and `entry_point: task:ToyEchoTask`.
+- `prompt.md` asks the agent to run `printf '%s' '{word}' | rev` and reply with `{"id": ..., "word": ..., "reversed": ..., "length": ...}`. The JSON braces are left as they are.
+- `schema.json` requires the four fields with their types.
+- `task.py` subclasses `TemplateSwarmTask` and also checks that `reversed` and `length` are correct, so an answer the model made up without running the tool is quarantined as `invalid`.
+- `items.jsonl` holds eight records; `endpoints.ergo.example.yaml` is an endpoints file with Ergo's KV capacity model.
+
+```bash
+exaforge swarm run --bundle examples/toy_echo --items examples/toy_echo/items.jsonl \
+    --endpoints aegis_endpoints.txt --model <served-model-name> \
+    --harness openclaude -k 4 --out /tmp/toy_out
+jq -c '{id, result}' /tmp/toy_out/results.jsonl
+```
+
+`examples/pdb_cds_miner/` holds the prompt, inputs and evaluation cases of the first real workload; its `task.yaml` and output schema are still to be written in this format.
+
+### Testing a bundle
+
+Load it the way the CLI does and check rendering and validation without any model:
+
+```python
+from exaforge.swarm.task import load_bundle
+
+task = load_bundle("my_task")
+prompt = task.render_prompt({"id": "1ABC"})
+assert task.validate_result('{"pdb_id": "1ABC", "entities": []}', {"id": "1ABC"}).ok
+```
+
+`examples/toy_echo/test_toy_echo.py` is such a test. Test files under `examples/` are collected by `pytest`, so give each a unique file name. Then do a small real run with `--limit 2 --keep-workdirs` and read `quarantine.jsonl`.
+
+## Batch tasks (`exaforge run`)
+
+For one chat completion per record, implement `exaforge.tasks.base.BaseTask` in a folder and select it with the `custom` task type:
 
 ```python
 from typing import Any
@@ -43,13 +210,6 @@ class MyTask(BaseTask):
         return {"answer": raw.strip()}
 ```
 
-Optional hooks on `BaseTask`:
-- `extract_item_metadata(item)`: copy fields from the input record into the output.
-- `build_records(item, response_text, parsed)`: fan one response out into several output records.
-- Raise `ItemSkipped(reason, skip_type)` from `prepare_messages` to skip an item (for example too long); skipped items are written to `<skip_type>.jsonl` and counted.
-
-## 2. Point a config at it
-
 ```yaml
 task:
     name: custom
@@ -65,30 +225,8 @@ reader: { name: jsonl, input_dir: /path/to/data, text_field: text, id_field: id 
 writer: { name: jsonl, output_dir: out }
 ```
 
-`temperature`, `max_tokens` and `top_p` are used by the orchestrator for every request. `params` is yours.
-
-Notes:
-- The module is loaded under a unique name, so two task folders may both call their file `task.py`.
-- The folder is put on `sys.path`, so `task.py` can import sibling modules.
-- Run from the directory that `search_path` is relative to (the repo root for the shipped examples).
-
-## 3. Test it the way users will run it
-
-Load it through the same mechanism as the CLI:
-
-```python
-from exaforge.tasks import get_task
-
-task = get_task({"name": "custom", "class_path": "task:MyTask",
-                 "search_path": "my_task", "params": {"style": "terse"}})
-```
-
-Test files next to a task (under `examples/`) are collected by `pytest`; give each a unique file name.
-
-## Worked examples
-- `examples/card_extraction/`: structured extraction from papers (three prompt modes).
-- `examples/qa_generation/`: fan-out task that skips too-short/too-long inputs and emits many records per item.
-- `examples/pdb_cds_miner/`: prompt, data and evaluation set for an agentic workload (skeleton; the agent-swarm task format is in progress).
+Optional hooks on `BaseTask`: `extract_item_metadata(item)` copies fields from the input record into the output; `build_records(item, response_text, parsed)` fans one response out into several records; raising `ItemSkipped(reason, skip_type)` from `prepare_messages` skips an item and writes it to `<skip_type>.jsonl`. `temperature`, `max_tokens` and `top_p` are used for every request; `params` is yours. The module is loaded under a unique name (two folders may both call their file `task.py`), and the folder is put on `sys.path`. Load it in tests the way the CLI does: `get_task({"name": "custom", "class_path": "task:MyTask", "search_path": "my_task"})`. Examples: `examples/card_extraction/` and `examples/qa_generation/`.
 
 ## Rules for task authors (and for ExaForge itself)
-Nothing under `src/exaforge/` may depend on a specific workload. If you find yourself wanting to edit ExaForge to support your task, that is a gap in the task interface: open an issue.
+
+Nothing under `src/exaforge/` may depend on a specific workload: no task names, prompts, schemas, ID formats or API hosts. If you find you need to edit ExaForge to support your task, that is a gap in the task interface: open an issue.

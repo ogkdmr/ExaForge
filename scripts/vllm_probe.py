@@ -3,15 +3,23 @@
 
 Stdlib only so it runs in any environment.
 
-  vllm_probe.py smoke URL MODEL
+  vllm_probe.py smoke URL MODEL [--expect-reasoning] [--max-tokens 512]
   vllm_probe.py bench URL MODEL [--levels 1,8,32,64] [--max-tokens 256]
                                 [--prompt-tokens 3000]
 
 ``smoke`` checks that streaming and non-streaming chat completions return a
-well-formed tool call.  ``bench`` runs closed-loop concurrent requests at each
-concurrency level and reports completion tokens/s and latency percentiles,
-using prompts of roughly ``--prompt-tokens`` tokens that share a long prefix
-(like an agent re-sending a growing context) with a unique suffix.
+well-formed tool call.  With ``--expect-reasoning`` (for models that always
+reason, served with a reasoning parser, e.g. Ergo) it also asks a question
+with a known answer, streaming and not, and requires the answer in
+``content`` and non-empty reasoning in its own field (``reasoning_content``
+or ``reasoning``), never mixed, with no control-token text (``<ctrl...>``
+etc.) leaking into any response.  The reasoning counts against max_tokens,
+so this mode defaults to --max-tokens 2048.
+
+``bench`` runs closed-loop concurrent requests at each concurrency level and
+reports completion tokens/s and latency percentiles, using prompts of roughly
+``--prompt-tokens`` tokens that share a long prefix (like an agent re-sending
+a growing context) with a unique suffix.
 """
 
 from __future__ import annotations
@@ -40,6 +48,13 @@ TOOLS = [
 ]
 
 
+# Chat-template control-token text that must never reach a client: Ergo's
+# SentencePiece CONTROL pieces, and <|...|>-style special tokens.
+CONTROL_MARKERS = ("<ctrl", "<eos>", "<bos>", "<|")
+REASONING_PROMPT = "What is 17*23? Reply with just the number."
+REASONING_ANSWER = "391"
+
+
 def _post(url: str, payload: dict, timeout: float = 600):
     req = urllib.request.Request(
         url.rstrip("/") + "/v1/chat/completions",
@@ -49,38 +64,103 @@ def _post(url: str, payload: dict, timeout: float = 600):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-def smoke(url: str, model: str) -> int:
+def _stream(url: str, payload: dict):
+    """Yield the first choice of each SSE chunk of a streaming request."""
+    with _post(url, {**payload, "stream": True}) as r:
+        for raw in r:
+            line = raw.decode().strip()
+            if not line.startswith("data:") or line.endswith("[DONE]"):
+                continue
+            choices = json.loads(line[5:]).get("choices") or []
+            if choices:
+                yield choices[0]
+
+
+def _reasoning(part: dict) -> str:
+    """Reasoning of a message or stream delta (vLLM >= 0.11 calls it `reasoning`)."""
+    return part.get("reasoning_content") or part.get("reasoning") or ""
+
+
+def _leaks(*texts: str | None) -> bool:
+    return any(m in (t or "") for t in texts for m in CONTROL_MARKERS)
+
+
+def smoke(
+    url: str, model: str, expect_reasoning: bool = False, max_tokens: int = 512
+) -> int:
     msgs = [{"role": "user", "content": "What is the weather in Paris? Use the tool."}]
-    base = {"model": model, "messages": msgs, "tools": TOOLS, "max_tokens": 512}
+    base = {"model": model, "messages": msgs, "tools": TOOLS, "max_tokens": max_tokens}
     ok = True
 
     with _post(url, {**base, "stream": False}) as r:
         data = json.load(r)
-    calls = data["choices"][0]["message"].get("tool_calls") or []
+    msg = data["choices"][0]["message"]
+    calls = msg.get("tool_calls") or []
     good = bool(calls) and calls[0]["function"]["name"] == "get_weather"
     if good:
         json.loads(calls[0]["function"]["arguments"])
     print(f"non-streaming tool call: {'PASS' if good else 'FAIL'}  {calls[:1]}")
     ok &= good
+    seen = [msg.get("content"), _reasoning(msg)]  # every text a client sees
 
-    names, args = [], ""
-    with _post(url, {**base, "stream": True}) as r:
-        for raw in r:
-            line = raw.decode().strip()
-            if not line.startswith("data:") or line.endswith("[DONE]"):
-                continue
-            delta = json.loads(line[5:])["choices"][0]["delta"]
-            for tc in delta.get("tool_calls") or []:
-                fn = tc.get("function", {})
-                if fn.get("name"):
-                    names.append(fn["name"])
-                args += fn.get("arguments") or ""
+    names, args, content, reasoning = [], "", "", ""
+    for choice in _stream(url, base):
+        delta = choice.get("delta") or {}
+        for tc in delta.get("tool_calls") or []:
+            fn = tc.get("function", {})
+            if fn.get("name"):
+                names.append(fn["name"])
+            args += fn.get("arguments") or ""
+        content += delta.get("content") or ""
+        reasoning += _reasoning(delta)
     good = "get_weather" in names
     if good:
         json.loads(args)
     print(f"streaming tool call:     {'PASS' if good else 'FAIL'}  name={names} args={args!r}")
     ok &= good
+    seen += [content, reasoning]
+
+    if expect_reasoning:
+        ok &= _check_reasoning(url, model, max_tokens)
+        good = not _leaks(*seen)
+        print(f"tool calls, no control-token text: {'PASS' if good else 'FAIL'}")
+        ok &= good
     return 0 if ok else 1
+
+
+def _check_reasoning(url: str, model: str, max_tokens: int) -> bool:
+    """Answer in `content`, reasoning in its own field, streaming and not."""
+    base = {
+        "model": model,
+        "messages": [{"role": "user", "content": REASONING_PROMPT}],
+        "max_tokens": max_tokens,
+        "temperature": 0,
+    }
+    with _post(url, {**base, "stream": False}) as r:
+        choice = json.load(r)["choices"][0]
+    msg = choice["message"]
+    ok = _report("non-streaming reasoning:", msg.get("content") or "", _reasoning(msg),
+                 choice.get("finish_reason"))
+
+    content, reasoning, finish = "", "", None
+    for choice in _stream(url, base):
+        delta = choice.get("delta") or {}
+        content += delta.get("content") or ""
+        reasoning += _reasoning(delta)
+        finish = choice.get("finish_reason") or finish
+    return _report("streaming reasoning:    ", content, reasoning, finish) and ok
+
+
+def _report(label: str, content: str, reasoning: str, finish: str | None) -> bool:
+    good = (
+        bool(reasoning.strip())
+        and REASONING_ANSWER in content
+        and reasoning.strip() not in content
+        and not _leaks(content, reasoning)
+    )
+    print(f"{label} {'PASS' if good else 'FAIL'}  content={content[:80]!r} "
+          f"reasoning={reasoning[:80]!r} finish_reason={finish}")
+    return good
 
 
 _FILLER = (
@@ -170,12 +250,17 @@ def main() -> int:
     ap.add_argument("url")
     ap.add_argument("model")
     ap.add_argument("--levels", default="1,8,32,64")
-    ap.add_argument("--max-tokens", type=int, default=256)
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="smoke: 512 (2048 with --expect-reasoning); bench: 256")
     ap.add_argument("--prompt-tokens", type=int, default=3000)
+    ap.add_argument("--expect-reasoning", action="store_true",
+                    help="smoke: also check the reasoning is kept apart from content")
     a = ap.parse_args()
     if a.mode == "smoke":
-        return smoke(a.url, a.model)
-    return bench(a.url, a.model, [int(x) for x in a.levels.split(",")], a.max_tokens, a.prompt_tokens)
+        max_tokens = a.max_tokens or (2048 if a.expect_reasoning else 512)
+        return smoke(a.url, a.model, a.expect_reasoning, max_tokens)
+    levels = [int(x) for x in a.levels.split(",")]
+    return bench(a.url, a.model, levels, a.max_tokens or 256, a.prompt_tokens)
 
 
 if __name__ == "__main__":

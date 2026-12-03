@@ -101,7 +101,11 @@ def smoke(
         json.loads(calls[0]["function"]["arguments"])
     print(f"non-streaming tool call: {'PASS' if good else 'FAIL'}  {calls[:1]}")
     ok &= good
-    seen = [msg.get("content"), _reasoning(msg)]  # every text a client sees
+    # Every text a client sees, tool-call names and arguments included.
+    seen = [msg.get("content"), _reasoning(msg)]
+    for call in calls:
+        fn = call.get("function") or {}
+        seen += [fn.get("name"), fn.get("arguments")]
 
     names, args, content, reasoning = [], "", "", ""
     for choice in _stream(url, base):
@@ -118,12 +122,14 @@ def smoke(
         json.loads(args)
     print(f"streaming tool call:     {'PASS' if good else 'FAIL'}  name={names} args={args!r}")
     ok &= good
-    seen += [content, reasoning]
+    seen += [content, reasoning, args, *names]
 
     if expect_reasoning:
         ok &= _check_reasoning(url, model, max_tokens)
-        good = not _leaks(*seen)
-        print(f"tool calls, no control-token text: {'PASS' if good else 'FAIL'}")
+        leaked = [t for t in seen if _leaks(t)]
+        verdict = f"FAIL  {leaked[0][:80]!r}" if leaked else "PASS"
+        print(f"tool calls, no control-token text: {verdict}")
+        good = not leaked
         ok &= good
     return 0 if ok else 1
 

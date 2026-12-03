@@ -180,6 +180,25 @@ class TestSmoke:
         assert r.returncode == 1
         assert "FAIL" in _line(r.stdout, "tool calls, no control-token text:")
 
+    @pytest.mark.parametrize("corrupted", ["non-streaming", "streaming"])
+    def test_control_token_in_tool_call_arguments_fails(
+        self, server: _Server, corrupted: str
+    ) -> None:
+        # A well-formed get_weather call whose argument text carries a leak.
+        bad = {**CALL, "function": {"name": "get_weather",
+                                    "arguments": '{"city": "<ctrl3>Paris"}'}}
+        bad_tool = {**ERGO["tool"], "tool_calls": [bad]}
+        if corrupted == "non-streaming":
+            reply = {**ERGO, "tool": bad_tool, "stream_tool": _deltas(ERGO["tool"])}
+        else:
+            reply = {**ERGO, "stream_tool": _deltas(bad_tool)}
+        r = _smoke(server, reply, "--expect-reasoning")
+        assert r.returncode == 1
+        assert "PASS" in _line(r.stdout, "non-streaming tool call:")
+        assert "PASS" in _line(r.stdout, "streaming tool call:")
+        leak = _line(r.stdout, "tool calls, no control-token text: FAIL")
+        assert "<ctrl3>Paris" in leak
+
     def test_max_tokens_flag_overrides_default(self, server: _Server) -> None:
         r = _smoke(server, ERGO, "--expect-reasoning", "--max-tokens", "4096")
         assert r.returncode == 0, r.stdout + r.stderr

@@ -7,6 +7,7 @@ shell-quoted ``vllm serve`` command per instance.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -17,8 +18,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 PBS = REPO / "scripts" / "spike_vllm_multinode.pbs"
 NODE = REPO / "scripts" / "vllm_node.sh"
+ERGO = REPO / "scripts" / "presets" / "ergo.env"
 JOBID = "424242.aurora-pbs"
 RUN = JOBID.split(".")[0]  # the run directory suffix
+ERGO_DIR = "/lus/flare/projects/ModCon/ogokdemir/models/Ergo"
 
 GPT_OSS_DIR = (
     "/flare/datasets/model-weights/hub/models--openai--gpt-oss-120b/"
@@ -114,6 +117,64 @@ class TestGptOssDefault:
     def test_dry_run_writes_nothing(self, tmp_path: Path) -> None:
         assert _dry_run(tmp_path, nodes=1).returncode == 0
         assert not (REPO / "local_runs" / f"spike_c16_{RUN}").exists()
+
+
+class TestErgoPreset:
+    def test_one_twelve_tile_instance_per_node(self, tmp_path: Path) -> None:
+        r = _dry_run(tmp_path, nodes=1, ENV_FILE=str(ERGO))
+        assert r.returncode == 0, r.stdout + r.stderr
+        header, instances = _header(r.stdout), _instances(r.stdout)
+        assert header["expect"] == "1"
+        assert header["out"].endswith(f"local_runs/spike_ergo_{RUN}")
+        assert list(instances) == [0]
+        env, argv = instances[0]
+        assert env["ZE_AFFINITY_MASK"] == ",".join(str(t) for t in range(12))
+        assert argv[:3] == ["vllm", "serve", ERGO_DIR]  # no numactl
+        expected = {
+            "--served-model-name": "ergo", "--port": "8000",
+            "--tensor-parallel-size": "4", "--pipeline-parallel-size": "3",
+            "--distributed-executor-backend": "mp", "--max-model-len": "65536",
+            "--max-num-seqs": "64", "--max-num-batched-tokens": "2048",
+            "--gpu-memory-utilization": "0.95", "--tool-call-parser": "ergo",
+            "--reasoning-parser": "ergo",
+        }
+        assert {k: _flag(argv, k) for k in expected} == expected
+        assert "--enforce-eager" in argv and "--enable-auto-tool-choice" in argv
+        for absent in ("--dtype", "--trust-remote-code", "--compilation-config"):
+            assert absent not in argv
+        assert "prewarm: none" in r.stdout
+        assert "preflight: >= 12 XPU tiles" in r.stdout
+        smoke = next(x for x in r.stdout.splitlines() if x.startswith("smoke:"))
+        assert smoke.endswith("ergo --expect-reasoning")
+
+    def test_sixteen_nodes_expect_sixteen(self, tmp_path: Path) -> None:
+        r = _dry_run(tmp_path, nodes=16, ENV_FILE=str(ERGO))
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert _header(r.stdout)["expect"] == "16"
+
+    def test_xpu_graphs(self, tmp_path: Path) -> None:
+        r = _dry_run(tmp_path, nodes=1, ENV_FILE=str(ERGO), ERGO_GRAPHS="1")
+        assert r.returncode == 0, r.stdout + r.stderr
+        _, argv = _instances(r.stdout)[0]
+        assert "--enforce-eager" not in argv
+        assert json.loads(_flag(argv, "--compilation-config")) == {
+            "mode": 0,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32, 48, 64],
+        }
+
+    def test_server_environment(self) -> None:
+        def sourced(**extra: str) -> list[str]:
+            cmd = (f"source {shlex.quote(str(ERGO))}; echo \"$PYTHONPATH|"
+                   '$TORCH_COMPILE_DISABLE|${VLLM_XPU_ENABLE_XPU_GRAPH-unset}"')
+            r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True,
+                               env=_env(**extra), timeout=30)
+            return r.stdout.strip().split("|")
+
+        assert sourced() == ["/home/ogokdemir/ergo/plugin", "1", "unset"]
+        override = sourced(ERGO_PLUGIN="/p/plugin", PYTHONPATH="/a")
+        assert override == ["/p/plugin:/a", "1", "unset"]
+        assert sourced(ERGO_GRAPHS="1")[2] == "1"
 
 
 class TestBadSettings:

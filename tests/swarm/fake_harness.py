@@ -12,7 +12,9 @@ one of ``ok`` (default), ``sleep`` (``FAKE_SLEEP=<seconds>`` first),
 ``orphan`` (leave a same-group child and a setsid child behind, then
 answer) and ``big_usage``.  ``hang`` and ``orphan`` write their
 children's PIDs to ``fake_pids.txt`` in the working directory.  With
-``FAKE_NOISE=<bytes>`` it first writes that much junk to stdout.
+``FAKE_NOISE=<bytes>`` it first writes that much junk to stdout; in
+``exec`` mode ``FAKE_EARLY_USAGE=<n>`` and ``FAKE_EARLY_FAILURE=1`` print
+a usage or failure event before that junk.
 
 The answer: for a prompt with ``Item: X`` and ``Word: Y`` lines (the toy
 example) the correct toy JSON; for ``ECHO=<w>`` the JSON ``{"echo": "<w>"}``.
@@ -141,6 +143,22 @@ def main():
         if not os.path.isfile(config):
             sys.stderr.write(f"fake harness: no Codex config at {config!r}\n")
             sys.exit(6)
+    if len(argv) > 1 and argv[1] == "exec":  # Codex events before the noise
+        early = re.search(r"FAKE_EARLY_USAGE=(\d+)", prompt)
+        if early:
+            n = int(early.group(1))
+            usage_event = {
+                "input_tokens": n,
+                "cached_input_tokens": 0,
+                "output_tokens": n,
+            }
+            print(json.dumps({"type": "turn.completed", "usage": usage_event}))
+        if "FAKE_EARLY_FAILURE=1" in prompt:
+            print(
+                json.dumps(
+                    {"type": "turn.failed", "error": {"message": "early failure"}}
+                )
+            )
     noise = int((re.search(r"FAKE_NOISE=(\d+)", prompt) or [None, "0"])[1])
     if noise:  # a chatty agent: this many bytes of stdout before the result
         line = "noise from a chatty agent\n"

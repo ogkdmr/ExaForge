@@ -16,6 +16,7 @@ ECHO={word}
 FAKE_MODE={mode}
 FAKE_SLEEP={sleep}
 FAKE_NOISE={noise}
+{extra}
 A JSON example that must survive rendering: {"echo": "<word>"}
 """
 
@@ -43,6 +44,7 @@ def write_echo_bundle(root: Path, **manifest_overrides: object) -> Path:
                 "mode": "mode",
                 "sleep": "sleep",
                 "noise": "noise",
+                "extra": "extra",
             },
         },
         "output": {"schema": "schema.json"},
@@ -61,6 +63,7 @@ def echo_item(
     sleep: float = 0,
     word: str | None = None,
     noise: int = 0,
+    extra: str = "-",
 ) -> dict:
     return {
         "id": item_id,
@@ -68,6 +71,7 @@ def echo_item(
         "mode": mode,
         "sleep": sleep,
         "noise": noise,
+        "extra": extra,
     }
 
 

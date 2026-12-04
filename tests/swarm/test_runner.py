@@ -786,3 +786,34 @@ async def test_scratch_and_output_are_private(
         assert _mode(d) == 0o700, d
     for name in ("prompt.txt", "stdout.txt", "stderr.txt"):
         assert _mode(workdir / name) == 0o600, name
+
+
+@pytest.mark.parametrize(
+    "early, status",
+    [("FAKE_EARLY_USAGE=10000", "budget_exceeded"), ("FAKE_EARLY_FAILURE=1", "failed")],
+    ids=["usage", "failure"],
+)
+async def test_codex_events_before_a_long_output_still_count(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+    early: str,
+    status: str,
+) -> None:
+    """Review follow-up: the runner keeps only the tail of stdout, and the
+    Codex usage and failure events before it were dropped with the rest."""
+    import exaforge.swarm.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "_READ_LIMIT", 64 << 10)
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        CodexAdapter(fake_harness),
+        max_tokens=5000,
+        max_retries=0,
+    )
+    await runner.run([echo_item("c1", noise=256 << 10, extra=early)])
+    results, quarantine = outputs(runner)
+    assert results == [], "the early event was ignored"
+    assert quarantine[0]["status"] == status

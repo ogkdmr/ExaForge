@@ -26,7 +26,7 @@ has its shell tool, so ``agent.tools`` is not applied.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,7 @@ from exaforge.swarm.harness.base import (
     TokenUsage,
     require_absolute,
 )
+from exaforge.swarm.harness.streams import STDOUT_FILE, iter_lines
 
 PROVIDER_ID = "exaforge"
 KEY_ENV = "EXAFORGE_SWARM_API_KEY"
@@ -47,6 +48,21 @@ LAST_MESSAGE = "last_message.txt"
 SCHEMA_FILE = "output_schema.json"
 
 SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
+
+
+_MAX_ERRORS = 20  # failure messages kept per attempt
+
+
+def _event(line: str | None) -> dict[str, Any] | None:
+    """One JSONL line as a Codex event, or ``None`` for anything else."""
+    text = (line or "").strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        event = json.loads(text)
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) and "type" in event else None
 
 
 def _toml_str(value: str) -> str:
@@ -135,17 +151,13 @@ class CodexAdapter(HarnessAdapter):
     def parse_result(
         self, returncode: int, stdout: str, stderr: str, workdir: Path
     ) -> HarnessResult:
-        events: list[dict[str, Any]] = []
-        for line in stdout.splitlines():
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(event, dict) and "type" in event:
-                events.append(event)
+        # Usage and failure events are spread over the whole JSONL stream,
+        # while the runner hands over only its tail: stream the full file,
+        # one line at a time, keeping just the running totals.
+        stream = workdir / STDOUT_FILE
+        lines: Iterable[str | None] = (
+            iter_lines(stream) if stream.is_file() else stdout.splitlines()
+        )
 
         answer: str | None = None
         last_file = workdir / LAST_MESSAGE
@@ -156,8 +168,14 @@ class CodexAdapter(HarnessAdapter):
         last_agent_text: str | None = None
         usage: TokenUsage | None = None
         errors: list[str] = []
-        meta: dict[str, Any] = {"events": len(events)}
-        for event in events:
+        meta: dict[str, Any] = {}
+        events = skipped = 0
+        for line in lines:
+            event = _event(line)
+            if event is None:
+                skipped += line is None
+                continue
+            events += 1
             kind = event["type"]
             if kind == "thread.started":
                 meta["thread_id"] = event.get("thread_id")
@@ -167,10 +185,10 @@ class CodexAdapter(HarnessAdapter):
                 # cached_input_tokens is a subset of input_tokens.
                 usage.input_tokens += int(u.get("input_tokens") or 0)
                 usage.output_tokens += int(u.get("output_tokens") or 0)
-            elif kind == "turn.failed":
+            elif kind == "turn.failed" and len(errors) < _MAX_ERRORS:
                 err = event.get("error")
                 errors.append(str(err.get("message") if isinstance(err, dict) else err))
-            elif kind == "error":
+            elif kind == "error" and len(errors) < _MAX_ERRORS:
                 errors.append(str(event.get("message")))
             elif kind == "item.completed":
                 item = event.get("item") or {}
@@ -179,6 +197,9 @@ class CodexAdapter(HarnessAdapter):
                 ):
                     last_agent_text = item["text"]
 
+        meta["events"] = events
+        if skipped:
+            meta["oversized_lines_skipped"] = skipped
         if answer is None:
             answer = last_agent_text
         if not events and answer is None:

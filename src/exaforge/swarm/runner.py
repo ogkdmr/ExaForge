@@ -54,6 +54,7 @@ from exaforge.swarm.harness.base import (
     HarnessResult,
     check_env_passthrough,
 )
+from exaforge.swarm.harness.streams import STDERR_FILE, STDOUT_FILE
 from exaforge.swarm.outdir import OutputDirLock, claim_output_dir
 from exaforge.swarm.private import (
     private_dir,
@@ -504,8 +505,8 @@ class AgentRunner:
             returncode, timed_out, start_error = await self._execute(
                 cmd, workdir, marker
             )
-            stdout, stdout_cut = _read_tail(workdir / "stdout.txt", _READ_LIMIT)
-            stderr, _ = _read_tail(workdir / "stderr.txt", _MAX_STDERR)
+            stdout, stdout_cut = _read_tail(workdir / STDOUT_FILE, _READ_LIMIT)
+            stderr, _ = _read_tail(workdir / STDERR_FILE, _MAX_STDERR)
             if start_error is not None:
                 status, error = "failed", start_error
             elif timed_out:
@@ -555,8 +556,8 @@ class AgentRunner:
         """Run *cmd*; return ``(returncode, timed_out, start_error)``."""
         stdin_path = cmd.stdin_path or Path(os.devnull)
         with (
-            private_open(workdir / "stdout.txt", "wb") as out,
-            private_open(workdir / "stderr.txt", "wb") as err,
+            private_open(workdir / STDOUT_FILE, "wb") as out,
+            private_open(workdir / STDERR_FILE, "wb") as err,
             open(stdin_path, "rb") as stdin,
         ):
             try:

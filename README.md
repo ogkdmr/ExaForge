@@ -27,7 +27,7 @@ all with Lustre-filesystem-aware I/O and built-in checkpointing.
   and structured JSONL log files.
 - **YAML configuration** — every knob is exposed in a single YAML file.
 - **Agent swarms** — `exaforge swarm run` runs one headless coding agent
-  (OpenClaude, Claude Code, Codex) per input record against the endpoints,
+  (OpenClaude, Claude Code, Codex, Pi, Hermes) per input record against the endpoints,
   with KV-aware admission, budgets, retries and quarantine. See
   [Agent swarms](#agent-swarms-exaforge-swarm).
 
@@ -109,11 +109,27 @@ exaforge swarm run --bundle examples/toy_echo --items examples/toy_echo/items.js
 
 **Harnesses** (`--harness`, binary from `PATH` or `--harness-bin`):
 
-| Harness | Endpoint API | Status |
-|---|---|---|
-| `openclaude` | OpenAI chat completions (`/v1`) | Verified on Aurora (vLLM gpt-oss-120b) |
-| `claude_code` | Anthropic Messages (`/v1/messages`) | Checked against a local mock of the API; **endpoint verification pending** (vLLM + Ergo) |
-| `codex` | OpenAI Responses (`/v1/responses`) | **Unverified**: built from the documented CLI config; refuses to start if `codex` is missing |
+| Harness | Endpoint API | Install (user level) | Status |
+|---|---|---|---|
+| `openclaude` | OpenAI chat completions (`/v1`) | `npm install -g @gitlawb/openclaude` (0.1.7) | Verified on Aurora: vLLM gpt-oss-120b, and the toy swarm against Ergo (8/8) |
+| `claude_code` | Anthropic Messages (`/v1/messages`) | [Claude Code](https://docs.claude.com/en/docs/claude-code) (2.1.335) | Verified on Aurora: the toy swarm against Ergo (8/8) |
+| `codex` | OpenAI Responses (`/v1/responses`) | `npm install -g @openai/codex@0.173.0` | Toy swarm 8/8 against a local mock of the API; **endpoint verification pending** (vLLM + Ergo) |
+| `pi` | OpenAI chat completions (`/v1`) | `npm install -g @earendil-works/pi-coding-agent@1.8.0` | Toy swarm 8/8 against a local mock; **endpoint verification pending** |
+| `hermes` | OpenAI chat completions (`/v1`) | `uv venv --seed --python 3.13 ~/.venvs/hermes-agent && ~/.venvs/hermes-agent/bin/pip install hermes-agent==0.19.0`, then `--harness-bin ~/.venvs/hermes-agent/bin/hermes` | Toy swarm 8/8 against a local mock; **endpoint verification pending** |
+
+The `npm` installs go into your Node prefix (here nvm's). `@openai/codex@0.174.0`
+was published without its Linux binary, hence the pin. The `@mariozechner/pi-coding-agent`
+package is deprecated in favour of `@earendil-works/pi-coding-agent`. Hermes 0.19.0 is
+the last release on PyPI; Nous now ships it only through its installer, Docker
+or Nix, and no longer supports pip installs. Its own venv keeps its Python
+packages away from the agents' `PATH`. "Verified against a mock" means the real
+CLI ran through `exaforge swarm run` on `examples/toy_echo` against a loopback
+stand-in for vLLM (the opt-in `EXAFORGE_SWARM_REAL_HARNESS=1` test): its shell
+tool ran, nothing but the endpoint was contacted, and its commands got the
+agent's environment. It says nothing about the model or vLLM's API.
+Codex's sandbox does not work on Aurora (no unprivileged user namespaces), so a
+bundle run there needs `harness_options: {codex: {sandbox: danger-full-access}}`;
+the run checks this and stops before any agent starts.
 
 Each agent gets a default-deny environment: only `PATH`, locale, `TZ`, `TERM`,
 `TMPDIR`, user and proxy variables are inherited, plus any names listed in the

@@ -4,7 +4,7 @@ A *task* is the workload-specific part of a run: how one input record becomes wo
 
 ExaForge runs two kinds of tasks:
 
-- **Swarm task bundles** (`exaforge swarm run`): one headless coding agent (OpenClaude, Claude Code, Codex) per input record, with tools, against vLLM endpoints. Most of this page.
+- **Swarm task bundles** (`exaforge swarm run`): one headless coding agent (OpenClaude, Claude Code, Codex, Pi, Hermes) per input record, with tools, against vLLM endpoints. Most of this page.
 - **Batch tasks** (`exaforge run`): one chat completion per record. See [Batch tasks](#batch-tasks-exaforge-run) at the end.
 
 ## Swarm task bundles
@@ -90,7 +90,7 @@ The agent's final answer is the harness's final message (or its structured outpu
 
 Validation uses a small built-in validator, because `jsonschema` is not an ExaForge dependency. It supports `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `anyOf`, `oneOf`, `allOf`, local `$ref` (an RFC 6901 JSON Pointer after `#`, such as `#/$defs/name` or `#/anyOf/0`; every `$ref` is resolved when the bundle loads), and ignores annotations (`title`, `description`, `$schema`, `format`, ...). A schema that uses any other keyword is **rejected when the bundle loads**, so validation is never skipped silently.
 
-`pass_schema_to_harness: true` also hands the schema to the harness (`--json-schema` for OpenClaude and Claude Code, `--output-schema` for Codex) for structured output. Whether that works against vLLM is unverified, so the default is off: ask for JSON in the prompt instead.
+`pass_schema_to_harness: true` also hands the schema to the harness (`--json-schema` for OpenClaude and Claude Code, `--output-schema` for Codex; Pi and Hermes have no such option and ignore it) for structured output. Whether that works against vLLM is unverified, so the default is off: ask for JSON in the prompt instead.
 
 ### Custom code
 
@@ -126,7 +126,7 @@ Each record runs as one agent: a harness process in its own process group, with 
 - **Tokens** (`max_tokens`): checked once, when the harness exits, against the usage it reports. An attempt over budget ends as `budget_exceeded`, with its answer kept in the quarantine record. The harnesses do not stream usage to the runner, so **the wall clock is the only limit that stops an agent while it runs**. OpenClaude reports no usage against vLLM today, so for it the token budget never triggers.
 - **Retries** (`max_retries`): for `timeout`, `failed` (crash, non-zero exit, harness-reported error) and `malformed` (no parseable harness output). `invalid` answers and `budget_exceeded` are final.
 - **KV admission** (`expected_context_tokens`): an agent starts only when an endpoint's KV budget has room for this much context. The default is the endpoint's maximum context: `max_context_tokens` from the endpoints file, or else the served model's `max_model_len`, which preflight reads from `GET /v1/models` (see the README).
-- **Context limit per call**: vLLM rejects a model call whose prompt plus requested `max_tokens` exceeds the served model's `max_model_len`. Claude Code asks for `max_tokens: 32000` on every call, so with a 131072-token model its prompts must stay under 99072 tokens. For long-context agents, lower it with `harness_options: {claude_code: {max_output_tokens: 8192}}`. Before any agent starts, the run refuses a per-call `max_tokens` that leaves no room for a prompt on an endpoint, and warns when the room left is below `expected_context_tokens`. (OpenClaude and Codex choose their own `max_tokens`; the adapters do not set it.)
+- **Context limit per call**: vLLM rejects a model call whose prompt plus requested `max_tokens` exceeds the served model's `max_model_len`. Claude Code asks for `max_tokens: 32000` on every call, Pi for 16384 and Hermes for 65536, so with a 131072-token model Claude Code's prompts must stay under 99072 tokens. For long-context agents, lower it with `harness_options: {claude_code: {max_output_tokens: 8192}}` (the same option exists for `pi` and `hermes`). Before any agent starts, the run refuses a per-call `max_tokens` that leaves no room for a prompt on an endpoint, and warns when the room left is below `expected_context_tokens`. (OpenClaude and Codex choose their own `max_tokens`; the adapters do not set it.) The adapters also tell Codex, Pi and Hermes the endpoint's `max_model_len` as their context window, when preflight read it.
 
 Every record ends as **exactly one line** in one of two files in `--out`:
 
@@ -141,31 +141,39 @@ Every record ends as **exactly one line** in one of two files in `--out`:
 
 ### Tools and harness options
 
-`agent.tools` uses the harness's own tool names (`Bash`, `Read`, `Edit`, `WebFetch`, ...). Agents usually reach external APIs with `curl`/`python` through `Bash`.
+`agent.tools` uses the harness's own tool names (`Bash`, `Read`, `Edit`, `WebFetch`, ...). The Claude-style names (`Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `LS`, `WebSearch`, `WebFetch`) also work for Pi and Hermes, which call them differently: the adapters map them. Agents usually reach external APIs with `curl`/`python` through `Bash`.
 
 | Harness | Tools | `harness_options` |
 |---|---|---|
 | `openclaude` | allowlist via `--tools`; `--bare` keeps only Bash, Edit, Read | `permission_mode` (`bypassPermissions`), `bare` (`true`), `api_key`, `extra_args` |
 | `claude_code` | allowlist via `--tools` and `--allowedTools` | `permission_mode` (`dontAsk`), `bare` (`false`), `max_output_tokens` (unset: the CLI asks for 32000 per call), `api_key`, `extra_args` |
-| `codex` | not applied: Codex always has its shell tool | `sandbox` (`workspace-write`), `network_access` (`true`), `wire_api` (`responses`), `api_key`, `extra_args` |
+| `codex` | not applied: Codex has no allowlist and always has its `exec_command` shell tool (plus `write_stdin`, `view_image`) | `sandbox` (`workspace-write`; see the Security model), `network_access` (`true`), `api_key`, `extra_args` |
+| `pi` | allowlist via `--tools` (`Bash` becomes `bash`, `Glob` becomes `find`, ...); no tools means `--no-tools`. Pi drops unknown names silently, so the run warns about them | `api` (`openai-completions`, or `openai-responses`), `max_output_tokens` (unset: 16384 per call), `api_key`, `extra_args` |
+| `hermes` | toolsets via `--toolsets`: `Bash` gives `terminal` (`terminal`, `process`), `Read`/`Write`/`Edit`/`Grep`/`Glob`/`LS` give `file`, `WebSearch`/`WebFetch` give `web` (needs its own search keys); Hermes toolset names work too. An empty list is refused: Hermes would read it as its full default set | `max_output_tokens` (unset: 65536 per call), `context_length` (default: the endpoint's `max_model_len`, else 131072), `max_turns`, `api_key`, `extra_args` |
 
 ### Security model
 
 Agents run commands the model writes, so each one gets as little as possible.
 
-**Environment: default deny.** An agent's process inherits only `PATH`, `LANG`, `LC_*`, `TZ`, `TERM`, `TMPDIR`, `USER`, `LOGNAME` and the proxy variables (`http_proxy`, `https_proxy`, `no_proxy` and their upper-case forms). The adapter then adds its own variables, which nothing inherited can override: the endpoint URL, served model and dummy key (`OPENAI_*`, `ANTHROPIC_*`, Codex's provider key), telemetry switches, the agent's `HOME`, and the runner's `EXAFORGE_SWARM_AGENT` marker. Anything else in your shell is **not** passed, including `HF_TOKEN`, `GH_TOKEN`, cloud credentials, an SSH agent socket, `LD_LIBRARY_PATH` and `PYTHONPATH`. A task that needs a variable names it in `agent.env_passthrough`, or a run adds it with `--env-passthrough NAME` (repeatable); the two lists are merged. Names an adapter sets itself (`HOME`, `OPENAI_*`, `ANTHROPIC_*`, `CLAUDE*`, `CODEX_*`, `EXAFORGE_SWARM_*`) are refused, and a listed variable that is not set is skipped with a warning.
+**Environment: default deny.** An agent's process inherits only `PATH`, `LANG`, `LC_*`, `TZ`, `TERM`, `TMPDIR`, `USER`, `LOGNAME` and the proxy variables (`http_proxy`, `https_proxy`, `no_proxy` and their upper-case forms). The adapter then adds its own variables, which nothing inherited can override: the endpoint URL, served model and dummy key (`OPENAI_*`, `ANTHROPIC_*`, the provider key Codex, Pi and Hermes read), telemetry switches, the agent's `HOME` and harness config directory, and the runner's `EXAFORGE_SWARM_AGENT` marker. Anything else in your shell is **not** passed, including `HF_TOKEN`, `GH_TOKEN`, cloud credentials, an SSH agent socket, `LD_LIBRARY_PATH` and `PYTHONPATH`. A task that needs a variable names it in `agent.env_passthrough`, or a run adds it with `--env-passthrough NAME` (repeatable); the two lists are merged. Names an adapter sets itself or a harness reads its config from (`HOME`, `OPENAI_*`, `ANTHROPIC_*`, `CLAUDE*`, `CODEX_*`, `PI_*`, `HERMES_*`, `EXAFORGE_SWARM_*`) are refused, and a listed variable that is not set is skipped with a warning.
 
-**Home and workdir.** Each agent runs in its own workdir under node-local temp space, with an empty `HOME` inside it (Codex also gets its own `CODEX_HOME` there). No user settings, hooks, plugins, credentials, `CLAUDE.md` or memory files reach the harness. The agent's tools see the same empty home, so user dotfiles and user-site Python packages are not visible to them either. The workdir is deleted after each attempt unless `--keep-workdirs` is given.
+The agent's shell commands get the same environment: each adapter makes sure no login shell (`/etc/profile`, which on Aurora loads Lmod modules) replaces `PATH` or adds `LD_LIBRARY_PATH`/`PYTHONPATH` behind its back. Codex runs commands with `bash -c` (`allow_login_shell = false`), Pi does so anyway, and Hermes, which snapshots a login shell for its `terminal` tool, sources a generated script that puts the agent's environment back. The opt-in real-harness test checks this for all five harnesses.
+
+**Home and workdir.** Each agent runs in its own workdir under node-local temp space, with an empty `HOME` inside it and the harness's own config directory next to it: `CODEX_HOME` for Codex, `--agent-dir` for Pi, `HERMES_HOME` for Hermes, each holding only the config the adapter generates. No user settings, hooks, plugins, credentials, `CLAUDE.md`/`AGENTS.md`, skills or memory files reach the harness. The agent's tools see the same empty home, so user dotfiles and user-site Python packages are not visible to them either. The workdir is deleted after each attempt unless `--keep-workdirs` is given.
+
+**No traffic but the endpoint.** The adapters switch off what the harnesses would otherwise fetch on every start: update checks, plugin and skill syncs, model catalogs and metadata lookups (Codex would contact api.github.com and chatgpt.com, Hermes pypi.org and openrouter.ai). The opt-in real-harness test runs every harness behind a proxy that refuses and records every request, and requires it to see none.
 
 **Permissions.** Every harness runs non-interactively, so nothing ever waits for a person:
 
-| Harness | Permission mode |
+| Harness | Permission and sandbox mode |
 |---|---|
-| `openclaude` | `--permission-mode bypassPermissions`: every call to an allowlisted tool runs |
-| `claude_code` | `--permission-mode dontAsk` with `--allowedTools <agent.tools>`: the listed tools run, anything else is denied |
-| `codex` | `approval_policy = "never"` and `sandbox_mode = "workspace-write"`: writes are limited to the workdir and temp space; network access is on |
+| `openclaude` | `--permission-mode bypassPermissions`: every call to an allowlisted tool runs. No sandbox |
+| `claude_code` | `--permission-mode dontAsk` with `--allowedTools <agent.tools>`: the listed tools run, anything else is denied. No sandbox |
+| `codex` | `approval_policy = "never"` and `sandbox_mode = "workspace-write"` (writes limited to the workdir and temp space, network on), or `read-only`, or `danger-full-access` (no sandbox). The sandbox needs unprivileged user namespaces: before any agent starts, the run executes one command in the chosen sandbox and stops if it fails. **On Aurora it fails** (`/proc/sys/user/max_user_namespaces` is 0, no Landlock), so there `harness_options.codex.sandbox: danger-full-access` is needed, as in `examples/toy_echo` |
+| `pi` | Pi has no approval step: every call to an allowlisted tool runs (`--tools`; `--no-tools` for none). `--no-approve` ignores project-local `.pi` files. No sandbox |
+| `hermes` | `--yolo`: no command waits for approval. Only the toolsets from `agent.tools` are enabled. No sandbox (the `local` terminal backend). Hermes 0.19 takes the prompt as a command-line argument, so prompts are limited to 128 KiB and **other users on the node can read them with `ps`** |
 
-**What this is not.** Agents run as your user, with your file-system permissions. An agent with `Bash` can read anything you can read, and must be assumed able to write anywhere you can, shared file systems included. Only Codex's `workspace-write` sandbox limits writes, and only where that sandbox works on the node (unverified on Aurora). The per-agent workdir and empty `HOME` keep your settings and secrets out of the agent's environment; they are not a sandbox. Network egress is not restricted either (`egress.hosts` is recorded, not enforced). Run swarms from an account whose data you are prepared to expose to the model's commands.
+**What this is not.** Agents run as your user, with your file-system permissions. An agent with `Bash` can read anything you can read, and must be assumed able to write anywhere you can, shared file systems included. Only Codex's `workspace-write` sandbox limits writes, and only where that sandbox works (not on Aurora). The per-agent workdir and empty `HOME` keep your settings and secrets out of the agent's environment; they are not a sandbox. Network egress of the agents' own commands is not restricted (`egress.hosts` is recorded, not enforced). Run swarms from an account whose data you are prepared to expose to the model's commands.
 
 ### Worked example: `examples/toy_echo`
 

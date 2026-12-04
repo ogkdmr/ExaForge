@@ -352,7 +352,11 @@ class TestCodex:
         assert config["model_provider"] == "exaforge"
         assert config["approval_policy"] == "never"
         assert config["sandbox_mode"] == "workspace-write"
-        assert config["sandbox_workspace_write"] == {"network_access": True}
+        # Commands may write the workspace (the cwd), temp space and HOME.
+        assert config["sandbox_workspace_write"] == {
+            "network_access": True,
+            "writable_roots": [cmd.env["HOME"]],
+        }
         provider = config["model_providers"]["exaforge"]
         assert provider["base_url"] == f"{EP.url}/v1"
         assert provider["wire_api"] == "responses"

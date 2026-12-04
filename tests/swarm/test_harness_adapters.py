@@ -769,7 +769,8 @@ class TestHermes:
             "api_mode": "chat_completions",
         }
         assert config["toolsets"] == ["terminal", "file"]
-        assert config["terminal"] == {"shell_init_files": [str(home / "agent_env.sh")]}
+        profile = tmp_path / "home" / ".bash_profile"
+        assert config["terminal"] == {"shell_init_files": [str(profile)]}
         assert config["memory"] == {
             "memory_enabled": False,
             "user_profile_enabled": False,
@@ -820,7 +821,7 @@ class TestHermes:
         monkeypatch.setenv("ODD_VALUE", odd_value)
         task = AgentTask("i", "p", ("Bash",), env_passthrough=("ODD_VALUE",))
         cmd = HermesAdapter().build_command(task, EP, tmp_path)
-        script = tmp_path / "hermes_home" / "agent_env.sh"
+        script = tmp_path / "home" / ".bash_profile"
         probe = f'export FROM_PROFILE=1 LD_LIBRARY_PATH=/opt/lib; . "{script}"; env -0'
         out = subprocess.run(
             ["/bin/bash", "-c", probe],
@@ -836,6 +837,31 @@ class TestHermes:
         assert seen["ODD_VALUE"] == odd_value
         assert "dummy" not in script.read_text()
 
+    def test_background_shells_get_the_agent_environment(self, tmp_path: Path) -> None:
+        """Hermes starts terminal(background=true) commands with `bash -lic`,
+        not from its snapshot: the agent's ~/.bash_profile must undo what
+        /etc/profile did (Lmod on Aurora: PATH, LD_LIBRARY_PATH, exported
+        module functions), keeping what the runner and Hermes add at run time
+        (the cleanup marker, HERMES_*, PYTHONUNBUFFERED)."""
+        cmd = HermesAdapter().build_command(TASK, EP, tmp_path)
+        runtime = {
+            "EXAFORGE_SWARM_AGENT": "run/item-1-12345678/1",
+            "HERMES_SESSION_ID": "s1",
+            "PYTHONUNBUFFERED": "1",
+        }
+        start = {**cmd.env, **runtime, "LEFTOVER_FROM_PROFILE": "1"}
+        out = subprocess.run(
+            ["/bin/bash", "-lic", "env -0"],  # as Hermes's process registry does
+            env=start,
+            cwd=tmp_path,
+            capture_output=True,
+            check=True,
+        ).stdout
+        seen = dict(v.split("=", 1) for v in out.decode().split("\0") if v and "=" in v)
+        for name in ("PWD", "SHLVL", "_", "OLDPWD"):  # bash's own
+            seen.pop(name, None)
+        assert seen == {**cmd.env, **runtime}
+
     def test_env_script_is_private(self, tmp_path: Path) -> None:
         """The script holds the agent's environment, passed-through
         credentials included: owner only, whatever the umask."""
@@ -844,7 +870,7 @@ class TestHermes:
             HermesAdapter().build_command(TASK, EP, tmp_path)
         finally:
             os.umask(old_umask)
-        script = tmp_path / "hermes_home" / "agent_env.sh"
+        script = tmp_path / "home" / ".bash_profile"
         assert stat.S_IMODE(script.stat().st_mode) == 0o600
 
     def test_env_script_keeps_the_cleanup_marker(self, tmp_path: Path) -> None:
@@ -853,7 +879,7 @@ class TestHermes:
         shell already has, or commands started from Hermes's snapshot would
         lose the marker the runner's sweep looks for."""
         HermesAdapter().build_command(TASK, EP, tmp_path)
-        script = tmp_path / "hermes_home" / "agent_env.sh"
+        script = tmp_path / "home" / ".bash_profile"
         marker = "20261204-000000-abcdef/item-1-12345678/1"
         probe = f'. "{script}"; printf %s "$EXAFORGE_SWARM_AGENT"'
         out = subprocess.run(

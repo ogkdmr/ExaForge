@@ -244,6 +244,52 @@ def test_agent_commands_get_the_agent_environment(
     assert hostile_env.requests == []
 
 
+# Started in the background where the shell tool can do that, then read
+# back by a second, foreground call (OUT is the file between the two).
+BACKGROUND_PROMPT = (
+    "# Background environment probe\nItem: {id}\nWord: {word}\nBackground: yes\n"
+    'Run: printf \'%s|%s|%s\' "$EXAFORGE_TEST_PASSTHROUGH" "$PATH" '
+    '"${LD_LIBRARY_PATH-unset}" > OUT\n'
+    "Then: for i in $(seq 100); do [ -s OUT ] && break; sleep 0.1; done; cat OUT\n"
+)
+
+
+@pytest.mark.parametrize("harness", sorted(HARNESSES))
+def test_background_commands_get_the_agent_environment(
+    tmp_path: Path,
+    hostile_env: DenyProxy,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+) -> None:
+    """A command the shell tool runs in the background (Hermes's
+    background=true, Claude Code's run_in_background; the others run it in
+    the foreground) gets the agent's environment too. Hermes starts each
+    one with an interactive login shell of its own."""
+    binary = find_binary(harness)
+    if binary is None:
+        pytest.skip(f"{harness} is not installed")
+    monkeypatch.setenv("EXAFORGE_TEST_PASSTHROUGH", "passed-through-42")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/must/not/reach/agents")
+    prompt = BACKGROUND_PROMPT.replace("OUT", str(tmp_path / "background.txt"))
+    bundle, items = probe_bundle(
+        tmp_path,
+        prompt,
+        harness,
+        binary,
+        env_passthrough=["EXAFORGE_TEST_PASSTHROUGH"],
+    )
+    with MockEndpoint() as mock:
+        result = swarm_run(tmp_path, bundle, items, harness, binary, mock.port)
+    assert result.exit_code == 0, result.output
+    (record,) = read_jsonl(tmp_path / "out" / "results.jsonl")
+    seen = json.loads(record["result"])["reversed"]  # what the background run saw
+    passed, path, ld_path = seen.split("|")
+    assert passed == "passed-through-42"
+    assert path.endswith(os.environ["PATH"]), path
+    assert ld_path == "unset"
+    assert hostile_env.requests == []
+
+
 # The child leaves the harness's process group with a double fork and
 # setsid(), records its PID and the marker it inherited, and sleeps. The
 # detach is Python inside quotes because Hermes refuses commands that use

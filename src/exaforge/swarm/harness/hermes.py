@@ -44,11 +44,12 @@ What the mock showed, and why the settings are what they are:
   ...) once per process.
 * Each call asks for ``max_tokens`` = 65536 for a custom provider unless
   the ``max_output_tokens`` option is set.
-* The ``terminal`` tool builds its environment from a login shell
-  (``bash -l``), so ``/etc/profile`` (Lmod on Aurora) would replace
-  ``PATH`` and add ``LD_LIBRARY_PATH``/``PYTHONPATH``.  A generated
-  ``terminal.shell_init_files`` script puts back the agent's own
-  environment before Hermes takes its snapshot.
+* The ``terminal`` tool uses login shells: it snapshots ``bash -l`` for
+  foreground commands and starts each background command with
+  ``bash -lic``, so ``/etc/profile`` (Lmod on Aurora) would replace
+  ``PATH`` and add ``LD_LIBRARY_PATH``/``PYTHONPATH`` and module
+  functions.  The agent's generated ``~/.bash_profile`` (also named in
+  ``terminal.shell_init_files``) puts back its own environment.
 """
 
 from __future__ import annotations
@@ -80,7 +81,11 @@ from exaforge.swarm.harness.base import (
 
 PROVIDER_ID = "exaforge"
 KEY_ENV = "EXAFORGE_SWARM_API_KEY"
-ENV_SCRIPT = "agent_env.sh"
+#: The agent's login-shell profile (in its empty HOME): undoes /etc/profile.
+ENV_SCRIPT = ".bash_profile"
+#: Exported names the script keeps as the shell has them: set at run time
+#: by the runner (its cleanup marker) or by Hermes for its commands.
+KEEP_ENV_PATTERNS = ("EXAFORGE_SWARM_*", "HERMES_*", "PYTHONUNBUFFERED")
 
 #: Claude-style tool names -> the Hermes toolset that provides them.
 TOOLSETS = {
@@ -149,18 +154,25 @@ def write_private(path: Path, text: str) -> None:
 
 
 def restore_env_script(env: dict[str, str]) -> str:
-    """A bash snippet that drops what a login profile exported and
-    re-exports *env* (sourced by Hermes before its environment snapshot).
+    """A bash profile that drops what /etc/profile exported and defined,
+    and re-exports *env*.
 
-    The runner's cleanup marker (:data:`MARKER_ENV`) is set only after this
-    script is written, so it is kept as the shell has it: commands started
-    from the snapshot must still carry it for the runner's sweep."""
+    Every login shell Hermes starts sources it right after /etc/profile:
+    the one it snapshots for foreground commands (also named in
+    ``terminal.shell_init_files``) and the ``bash -lic`` of each background
+    command.  Names in :data:`KEEP_ENV_PATTERNS` are kept as the shell has
+    them: the runner's cleanup marker (:data:`MARKER_ENV`) is set only after
+    this file is written, and Hermes adds its own variables to its commands."""
+    keep = "|".join(KEEP_ENV_PATTERNS)
     lines = [
-        "# Written by ExaForge. Hermes snapshots a login shell for its terminal",
-        "# tool, and /etc/profile may replace PATH or add library paths (Lmod",
-        "# on Aurora); put back the environment the agent was started with,",
-        f"# keeping the runner's cleanup marker ({MARKER_ENV}).",
-        f'for __v in $(compgen -e); do [ "$__v" = {MARKER_ENV} ] || unset "$__v"; done',
+        "# Written by ExaForge. Hermes starts login shells for its terminal tool,",
+        "# and /etc/profile may replace PATH, add library paths and define",
+        "# functions (Lmod on Aurora); put back the environment the agent was",
+        f"# started with, keeping run-time names ({MARKER_ENV}, Hermes's own).",
+        # Readonly variables (SUSE's PROFILEREAD) cannot be unset: unexport them.
+        f"for __v in $(compgen -e); do case $__v in {keep}) ;; "
+        '*) unset "$__v" 2>/dev/null || export -n "$__v" ;; esac; done',
+        'for __v in $(compgen -A function); do unset -f "$__v"; done',
         "unset __v",
     ]
     lines += [f"export {k}={shlex.quote(v)}" for k, v in sorted(env.items())]
@@ -273,7 +285,7 @@ class HermesAdapter(HarnessAdapter):
         hermes_home.mkdir(parents=True, exist_ok=True)
         env = self.base_env(task, endpoint, workdir)
         env["HERMES_HOME"] = str(hermes_home)
-        env_script = hermes_home / ENV_SCRIPT
+        env_script = Path(env["HOME"]) / ENV_SCRIPT
         write_private(env_script, restore_env_script(env))  # holds credentials
         env[KEY_ENV] = self.api_key  # in the environment only, not in a file
         (hermes_home / "config.yaml").write_text(

@@ -12,7 +12,10 @@ request's shell tool (``Bash``, ``bash``, ``exec_command``, ``terminal``,
 answers with the toy JSON built from the tool's output, so a correct
 answer proves the tool ran.  A ``Run: <command>`` line in the prompt
 replaces the toy's command (tests use it to look inside the agent's
-shell).  A request that offers no shell tool (a harness's title or
+shell), ``Background: yes`` asks the tool to run it in the background
+where it can, and a ``Then: <command>`` line adds a second shell call
+whose output becomes the answer.  A request that offers no shell tool (a
+harness's title or
 summary call) gets a short text answer.  Like vLLM,
 streamed chat completions carry usage only when ``stream_options``
 asks for it.  Every request is recorded in :attr:`MockEndpoint.requests`.
@@ -78,39 +81,54 @@ def _tool_spec(tool: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return tool.get("name", ""), schema
 
 
-def _shell_call(tools: list[dict[str, Any]], command: str) -> tuple[str, dict] | None:
-    """The shell tool among *tools* and its arguments for *command*."""
+def _shell_call(
+    tools: list[dict[str, Any]], command: str, background: bool = False
+) -> tuple[str, dict] | None:
+    """The shell tool among *tools* and its arguments for *command* (run in
+    the background if asked and the tool can: Hermes's ``background``,
+    Claude Code's ``run_in_background``)."""
     for tool in tools:
         name, schema = _tool_spec(tool)
         if name not in SHELL_TOOLS:
             continue
         props = schema.get("properties") or {}
         if "cmd" in props:
-            return name, {"cmd": command}
-        if props.get("command", {}).get("type") == "array":
-            return name, {"command": ["bash", "-lc", command]}
-        return name, {"command": command}
+            args: dict[str, Any] = {"cmd": command}
+        elif props.get("command", {}).get("type") == "array":
+            args = {"command": ["bash", "-lc", command]}
+        else:
+            args = {"command": command}
+        flag = next(
+            (f for f in ("background", "run_in_background") if f in props), None
+        )
+        if background and flag:
+            args[flag] = True
+        return name, args
     return None
 
 
 def _plan(
-    messages: list[dict[str, Any]], tool_output: str | None, tools: list[dict]
+    messages: list[dict[str, Any]], tool_outputs: list[str], tools: list[dict]
 ) -> tuple[tuple[str, dict] | None, str]:
-    """(shell tool call to make, or None) and the final answer text."""
+    """(shell tool call to make, or None) and the final answer text, given
+    the tool results so far."""
     text = _text_of(messages)
     word = re.search(r"^Word: (\S+)", text, re.M)
     item = re.search(r"^Item: (\S+)", text, re.M)
     if not (word and item):
         return None, "mock: no toy prompt found"
-    if tool_output is None:
-        run = re.search(r"^Run: (.+)$", text, re.M)  # a test's own command
-        command = run.group(1) if run else f"printf '%s' '{word.group(1)}' | rev"
-        call = _shell_call(tools, command)
+    run = re.search(r"^Run: (.+)$", text, re.M)  # a test's own command
+    then = re.search(r"^Then: (.+)$", text, re.M)  # and one to run after it
+    steps = [run.group(1) if run else f"printf '%s' '{word.group(1)}' | rev"]
+    steps += [then.group(1)] if then else []
+    if len(tool_outputs) < len(steps):
+        background = not tool_outputs and re.search(r"^Background: yes$", text, re.M)
+        call = _shell_call(tools, steps[len(tool_outputs)], bool(background))
         return (call, "") if call else (None, "mock: no shell tool offered")
     answer = {
         "id": item.group(1),
         "word": word.group(1),
-        "reversed": tool_output,
+        "reversed": tool_outputs[-1],
         "length": len(word.group(1)),
     }
     return None, json.dumps(answer)
@@ -182,7 +200,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def _anthropic(self, body: dict[str, Any]) -> None:
-        tool_output = None
+        tool_outputs: list[str] = []
         for message in body.get("messages", []):
             for block in (
                 message.get("content")
@@ -190,14 +208,15 @@ class _Handler(BaseHTTPRequestHandler):
                 else []
             ):
                 if isinstance(block, dict) and block.get("type") == "tool_result":
-                    tool_output = _output_text(block.get("content"))
+                    tool_outputs.append(_output_text(block.get("content")))
         call, answer = _plan(
-            body.get("messages", []), tool_output, body.get("tools", [])
+            body.get("messages", []), tool_outputs, body.get("tools", [])
         )
+        n = len(tool_outputs) + 1  # a fresh call id per step, as models give
         if call:
             name, args = call
             blocks = [
-                {"type": "tool_use", "id": "toolu_1", "name": name, "input": args}
+                {"type": "tool_use", "id": f"toolu_{n}", "name": name, "input": args}
             ]
             stop = "tool_use"
         else:
@@ -257,16 +276,17 @@ class _Handler(BaseHTTPRequestHandler):
         self._sse({"type": "message_stop"}, "message_stop")
 
     def _openai(self, body: dict[str, Any]) -> None:
-        tool_output = None
+        tool_outputs: list[str] = []
         for message in body.get("messages", []):
             if message.get("role") == "tool":
-                tool_output = _output_text(message.get("content"))
+                tool_outputs.append(_output_text(message.get("content")))
         call, answer = _plan(
-            body.get("messages", []), tool_output, body.get("tools", [])
+            body.get("messages", []), tool_outputs, body.get("tools", [])
         )
+        n = len(tool_outputs) + 1  # a fresh call id per step, as models give
         tool_call = (
             {
-                "id": "call_1",
+                "id": f"call_{n}",
                 "type": "function",
                 "function": {"name": call[0], "arguments": json.dumps(call[1])},
             }
@@ -334,17 +354,18 @@ class _Handler(BaseHTTPRequestHandler):
         items = body.get("input")
         if isinstance(items, str):
             items = [{"type": "message", "role": "user", "content": items}]
-        tool_output = None
+        tool_outputs: list[str] = []
         for item in items or []:
             if item.get("type") == "function_call_output":
-                tool_output = _output_text(item.get("output"))
+                tool_outputs.append(_output_text(item.get("output")))
         messages = [i for i in items or [] if i.get("type", "message") == "message"]
-        call, answer = _plan(messages, tool_output, body.get("tools", []))
+        call, answer = _plan(messages, tool_outputs, body.get("tools", []))
+        n = len(tool_outputs) + 1  # a fresh call id per step, as models give
         if call:
             out: dict[str, Any] = {
                 "type": "function_call",
-                "id": "fc_1",
-                "call_id": "call_1",
+                "id": f"fc_{n}",
+                "call_id": f"call_{n}",
                 "name": call[0],
                 "arguments": json.dumps(call[1]),
                 "status": "completed",

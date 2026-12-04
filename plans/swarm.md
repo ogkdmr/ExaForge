@@ -288,3 +288,8 @@ Worktree `~/wt/exaforge-ergo`, branch `ergo-backend` off main `1a2dd19`, draft P
   - **Harness version** (93b32c6, decided with the coordinator): recorded and warned about on resume, not refused, since Claude Code updates itself. A different executable is still refused.
   - **Process note:** a `$TMPDIR` in a double-quoted `git commit -m` was expanded by the shell, so e9fd1b3's message reads `/exaforge-swarm-$USER`; later messages go through `git commit -F`.
   - Tests: 522 pass, 2 opt-in skipped.
+- **Follow-up after round 3 (final) of the review of #26** (4e326f1, b5d3532, 4fbfab7; each regression test failed on the code before its fix):
+  - **Scratch race:** private directories are checked and tightened through a no-follow descriptor (`O_PATH | O_NOFOLLOW`, `fstat` ownership, mode via `/proc/self/fd`), so a link planted between `mkdir` and `chmod` is refused. This also works on a `0000` directory left by umask `0777`.
+  - **FIFO:** private files open with `O_NONBLOCK` and must be regular files of the user, so a planted FIFO is refused instead of hanging the run.
+  - **Passthrough values:** fingerprinted in the identity as HMAC-SHA256 with a per-directory key in `<out>/.identity_key` (`0600`), with null for unset. A changed value refuses the resume; values are never stored.
+  - Tests: 531 pass, 2 opt-in skipped. Next: the node toy-swarm run, then merge.

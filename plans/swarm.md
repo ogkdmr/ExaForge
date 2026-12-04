@@ -252,3 +252,63 @@ Worktree `~/wt/exaforge-ergo`, branch `ergo-backend` off main `1a2dd19`, draft P
   - Pi and Hermes adapters (#8, #9);
   - a separate-placement run on several nodes (Phase 2);
   - KV-aware admission against a live Ergo endpoint (#22) at realistic agent context lengths.
+
+### 2026-12-04 (later): Codex, Pi and Hermes adapters, checked against a mock (#20, #8, #9)
+Worktree `~/wt/exaforge-harness`, branch `more-harnesses` off main `c44a595`. Login node only; nothing submitted to PBS.
+- **Installed (user level, nothing system-wide):**
+  - **Codex CLI 0.173.0**: `npm install -g @openai/codex@0.173.0` into nvm's Node 24.14.1. 0.174.0 was published at 02:12 UTC today without its `@openai/codex-linux-x64` build (npm E404 on `0.174.0-linux-x64`), so its launcher dies with "Missing optional dependency"; keep the pin until that build appears.
+  - **Pi 1.8.0**: `npm install -g @earendil-works/pi-coding-agent@1.8.0`. The `@mariozechner/pi-coding-agent` package (0.73.1) is deprecated in favour of it (same maintainers).
+  - **Hermes Agent 0.19.0**: `uv venv --seed --python 3.13.2 ~/.venvs/hermes-agent && ~/.venvs/hermes-agent/bin/pip install hermes-agent==0.19.0` (binary `~/.venvs/hermes-agent/bin/hermes`). PyPI stops at 0.19.0 (= GitHub `v2026.7.20`); the current release is v0.23.6 (2026-12-02). It needs Python 3.14 and ships only through `curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash`, Docker or Nix: its `setup.py` refuses to build wheels outside Nix, and its docs list pip installs as unsupported. A hand-installed Python 3.14 for an editable v0.23.6 checkout was blocked by this session's permission classifier, and I did not try another way round it.
+- **Done:**
+  - *Mock* (`tests/swarm/mock_endpoint.py`): `/v1/responses` (SSE and JSON) for Codex. The shell tool is taken from the request (`Bash`, `bash`, `exec_command`, `terminal`, ...) with arguments shaped from its schema. Tool outputs are unwrapped (JSON envelopes, Codex's `Output:` header). Like vLLM, streaming usage is sent only when `stream_options.include_usage` asks for it, and `/v1/models` reports `max_model_len` (65536, the Ergo preset's). There is also a `Run: <command>` prompt directive, and `DenyProxy`, a proxy that refuses and records every request.
+  - *Machinery:* `EndpointRef.max_model_len` (from preflight). Codex, Pi and Hermes get it as their context window. `PI_*` and `HERMES_*` can no longer be passed through. `HarnessAdapter.version_env()` sets extra variables for the `--version` check.
+  - *Codex* (`harness/codex.py`), checked against the real CLI:
+    - `--strict-config` (an unknown key is an error, so a renamed setting cannot silently change what agents may do) and `--ephemeral`.
+    - `allow_login_shell = false`; only plain function tools: no hosted `web_search`, sub-agents (`[agents] enabled = false`), goal tools, `request_user_input` or bundled skills.
+    - No update check, analytics, feedback, history or plugin sync; `model_context_window`.
+    - A sandbox probe in `healthcheck()`.
+    - The `wire_api` option is gone: 0.173 accepts only `responses`.
+  - *Pi* (`harness/pi.py`):
+    - Per-agent `--agent-dir` with a generated `models.json` (one custom provider, `openai-completions` by default, the key from `$EXAFORGE_SWARM_API_KEY`). `--mode json --no-session --offline --no-approve`, and every `--no-*` resource flag.
+    - Claude-style tool names are mapped (`Bash` to `bash`, `Glob` to `find`); `--no-tools` when there are none.
+    - Results are judged from the JSONL events.
+  - *Hermes* (`harness/hermes.py`):
+    - Per-agent `HERMES_HOME` with a generated `config.yaml`: a named provider with `key_env`, `context_length`, optional `max_tokens`, toolsets mapped from `agent.tools`; memory, curator, model catalog, LSP, lazy installs and tirith off.
+    - Runs `hermes chat -Q --query=<prompt> --provider exaforge -m <model> --toolsets ... --yolo --source tool --ignore-rules`.
+    - Usage comes from `state.db`, found through the `session_id:` line on stderr.
+  - *Other:* the toy bundle sets `codex: {sandbox: danger-full-access}` and `hermes: {max_output_tokens: 8192}`, and `scripts/spike_vllm_multinode.pbs` takes `SWARM_HARNESSES` space- or comma-separated (Hermes from `HERMES_BIN`).
+  - *Docs:* the README harness table (install, version, status) and the Security model in `docs/writing-a-task.md`.
+  - Tests: 460 -> 503 pass; opt-in 2 -> 10.
+- **Verified here** (real CLIs, loopback mock, `PYTHONPATH=src python -m exaforge swarm run --bundle examples/toy_echo ... -k 4`):
+
+  | harness | ok / quarantined | requests carrying a tool result | p50 / p95 (s) | peak RSS | CPU per agent |
+  |---|---|---|---|---|---|
+  | openclaude 0.1.7 | 8 / 0 | 8 | 1.06 / 1.11 | ~228 MB | 1.15 s |
+  | claude_code | 8 / 0 | 8 | 0.48 / 0.51 | ~180 MB | 0.5 s |
+  | codex 0.173.0 | 8 / 0 | 8 | 0.22 / 0.25 | 90-117 MB | 0.28 s |
+  | pi 1.8.0 | 8 / 0 | 8 | 0.46 / 0.49 | ~93 MB | 0.53 s |
+  | hermes 0.19.0 | 8 / 0 | 8 | 3.49 / 3.57 | ~110 MB | 2.8 s |
+
+  Every answer passed the toy check (a reversal not produced by the tool is rejected). RSS and CPU are for one toy agent with two instant model calls, i.e. mostly start-up cost; Hermes's is Python imports. The opt-in test (`EXAFORGE_SWARM_REAL_HARNESS=1`) passes for all five harnesses. It also checks the offered tools and per-call `max_tokens`, that a refusing proxy saw no request at all, that inherited tokens never reach the endpoint, that no processes are left, and that agent commands see a passed-through variable, the agent's `PATH` and no `LD_LIBRARY_PATH`. The spike script's toy step, run outside PBS against the mock, gives `PASS 8/8` for codex, pi and hermes.
+- **Learned:**
+  1. **Codex's sandbox cannot run on Aurora.** `read-only` and `workspace-write` use bubblewrap. The login node has `/proc/sys/user/max_user_namespaces = 0` and no Landlock (LSMs: lockdown, capability, apparmor, bpf), so every command fails with `bwrap: Creating new namespace failed ... (ENOSPC)`, and the legacy Landlock path panics ("requires bubblewrap"). **Codex still exits 0**: the model got the bwrap error as the command's output. So `healthcheck()` runs `codex sandbox -c sandbox_mode=... -- /bin/sh -c 'echo <marker>'` and requires the marker; on this node it stops the run with an actionable message. Compute nodes are assumed to be the same (unverified).
+  2. **Codex 0.173 tools.** It offers `exec_command` (a `cmd` string), `write_stdin` and `view_image`. By default it also offers a hosted `web_search`, a `namespace`-typed `multi_agent_v1`, goal tools, `request_user_input` and about 2.5 KB of OpenAI-product skills per turn. vLLM 0.26.1.dev0 (the frameworks env) would not reject them: its Responses route passes only function tools to the chat template (namespaces flattened, hosted tools dropped; read in its source). But they cannot work against vLLM, and sub-agents would bypass the scheduler's KV admission, so they are off. At start-up its plugin sync contacts api.github.com, then chatgpt.com (`features.plugins = false`). It sends `store: false`, `include: [reasoning.encrypted_content]`, `reasoning.summary: auto` and no `max_output_tokens`. **Check on a node** that Ergo's reasoning items round-trip through `/v1/responses`.
+  3. **Login shells undo the default-deny environment.** Codex runs commands with `bash -lc`, and Hermes snapshots `bash -l` for its terminal tool. On Aurora `/etc/profile` (Lmod) drops the user's `~/.local/bin` and nvm entries from `PATH` and adds Lmod's `LD_LIBRARY_PATH`, `PYTHONPATH` (oneAPI advisor) and about 200 other variables; Hermes's system prompt then reported `python3=3.6.15`. Fixes: Codex `allow_login_shell = false`. Hermes gets a `terminal.shell_init_files` script that unsets everything the profile exported and re-exports the agent's environment (the endpoint key stays out of the file). Pi already uses a non-login shell.
+  4. **Pi.** Tool names are case-sensitive and unknown ones are dropped silently: `--tools Bash` gave the model no tools and still exit 0. JSON mode exits 0 even when every call failed (connection refused, three retries); the failure is only in the events. It asks for `stream_options.include_usage`, so vLLM reports usage, and `max_completion_tokens` = 16384. Stdin is taken as the prompt. Model ids containing `/` or `:` work with `--provider exaforge --model <id>`.
+  5. **Hermes 0.19.0:**
+     - Without a provider in `config.yaml` it stops ("isn't configured yet").
+     - A bare `custom` provider ignores `model.api_key` and sends `no-key-required`; a named provider with `key_env` works.
+     - Without `model.context_length` it fetches model metadata from openrouter.ai. Its `custom` profile asks for `max_tokens` 65536 per call, which equals the Ergo preset's `--max-model-len 65536`: the headroom check refuses that, hence the toy's 8192.
+     - Every `chat` start and every `--version` asks PyPI for updates, with no setting to turn it off. The adapter pre-fills Hermes's own 6-hour `.update_check` cache with the version from `healthcheck()`, whose `--version` run gets a closed local proxy.
+     - `-t ""` means its full default toolset (17 tools), so an empty tool list is refused.
+     - The tirith warning lands on stdout unless tirith is disabled.
+     - It probes `/api/v1/models`, `/api/tags`, `/v1/props`, `/props` and `/version` once per process.
+     - No `--query-file`: the prompt is argv, so prompts are capped at 128 KiB and visible to `ps`.
+     - Exit code: 0 ok, 1 failed (the error then replaces the answer on stdout).
+     - Start-up costs about 3.4 s wall and 2.8 s CPU per agent.
+- **Next:**
+  1. On a node, run the toy against Ergo for the new harnesses: `qsub -o local_runs/ -l select=1 -q debug -v "ENV_FILE=scripts/presets/ergo.env,SWARM_TOY=1,SWARM_HARNESSES='codex,pi,hermes'" scripts/spike_vllm_multinode.pbs`; expect `toy swarm <h> PASS exit=0 ok=8/8` per harness in `job.log`.
+  2. Check Codex against Ergo's `/v1/responses` (reasoning items, streamed tool calls) and against gpt-oss.
+  3. Decide the Hermes version: 0.19.0 from PyPI, or v0.23.x through Nous's installer, which adds `--query-file`, `--format stream-json` and `--usage-file`.
+  4. Decide whether Codex should default to `danger-full-access`, given that its sandbox cannot run on Aurora.
+  5. Measure the real per-agent context of each harness (system prompt and tools; Codex's base prompt is about 17 KB) for `expected_context_tokens`.

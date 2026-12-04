@@ -1,10 +1,10 @@
 """A harness's output files, and reading them with bounded memory.
 
-The runner writes each attempt's stdout and stderr to these files in the
-workdir and hands adapters only a bounded tail of stdout.  An adapter whose
-format spreads facts across the whole stream (Codex's JSONL usage and
-failure events) reads the file itself with :func:`iter_lines`, processing
-one line at a time.
+The runner captures each attempt's stdout and stderr in files of its own
+(:func:`capture_file`) and hands adapters only a bounded tail of stdout.
+An adapter whose format spreads facts across the whole stream (Codex's
+and Pi's JSONL usage and failure events) reads the file itself with
+:func:`iter_lines`, processing one line at a time.
 """
 
 from __future__ import annotations
@@ -14,6 +14,10 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+#: The runner's directory in an attempt's workdir, holding the capture.  The
+#: agent runs in another one (:data:`~exaforge.swarm.harness.base.AGENT_CWD`),
+#: so nothing it writes, moves or deletes in its cwd reaches these files.
+RUNNER_DIR = "_runner"
 STDOUT_FILE = "stdout.txt"
 STDERR_FILE = "stderr.txt"
 
@@ -22,6 +26,12 @@ STDERR_FILE = "stderr.txt"
 MAX_LINE_BYTES = 1 << 20
 
 _CHUNK = 1 << 16
+
+
+def capture_file(workdir: Path, name: str = STDOUT_FILE) -> Path:
+    """Where the runner captures *name* (:data:`STDOUT_FILE` or
+    :data:`STDERR_FILE`) for the attempt whose workdir is *workdir*."""
+    return Path(workdir) / RUNNER_DIR / name
 
 
 def iter_lines(

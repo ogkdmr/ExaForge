@@ -4,6 +4,10 @@ OpenClaude and Claude Code both print one JSON object on stdout when
 they finish (``{"type": "result", "subtype": "success", "is_error": false,
 "result": "...", "num_turns": 2, "usage": {...}, ...}``).  Anything else
 on stdout (warnings, banners) is ignored; the last ``result`` object wins.
+
+Lines are split on LF only.  The CLIs write non-ASCII raw (Node's
+``JSON.stringify``), so U+0085, U+2028 and U+2029 can appear inside a JSON
+string, and ``str.splitlines()`` would break the line at them too.
 """
 
 from __future__ import annotations
@@ -17,8 +21,8 @@ _META_KEYS = ("session_id", "subtype", "stop_reason", "duration_ms", "total_cost
 
 
 def _find_envelope(stdout: str) -> dict[str, Any] | None:
-    for line in reversed(stdout.splitlines()):
-        line = line.strip()
+    for line in reversed(stdout.split("\n")):  # LF only (see above)
+        line = line.strip()  # also the CR of a CRLF
         if not line.startswith("{"):
             continue
         try:

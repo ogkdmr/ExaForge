@@ -2,12 +2,13 @@
 # per node at TP=4 x PP=3 over all 12 tiles; one node on the debug queue.
 # 16 nodes: ergo_16.yaml (keep the two in sync).
 #
-# Needs the Aegis `ergo-support` branch (ExaForge #14, #16-#18) for
-# frameworks_module, pipeline_parallel_size, env, dtype/trust_remote_code/
-# enforce_eager, numa, prewarm, per-model startup_timeout and plain-directory
-# model_source.  Aegis main ignores those keys: it would size each instance
-# from TP alone (4 tiles, 3 per node, no PP) and fail to load the model.  The
-# aegis in aegis_env must be that branch.
+# Needs Aegis >= e8704d5 (main after Aegis PR #7; the pin in pyproject.toml)
+# for frameworks_module, pipeline_parallel_size, env, dtype/trust_remote_code/
+# enforce_eager, numa, prewarm, per-model startup_timeout, plain-directory
+# model_source and stage_dirs.  An older Aegis ignores those keys: it would
+# size each instance from TP alone (4 tiles, 3 per node, no PP) and fail to
+# load the model.  `aegis submit` runs the aegis in aegis_env, so that
+# environment needs this version too.
 # The serving recipe is Ergo-Aurora-Deploy scripts/serve_ergo.sh; the same
 # server under the ExaForge spike is scripts/presets/ergo.env.
 # HF token: not needed (local weights); Aegis reads $HF_TOKEN if set.
@@ -20,19 +21,23 @@ filesystems: flare:home
 frameworks_module: frameworks/2026.1.0   # ALCF's vLLM 0.26.1 XPU, instead of conda_env
 aegis_env: /home/ogokdemir/.conda/envs/exaforge-env/
 startup_timeout: 1800   # job-wide; the per-model value below says the same
+# The checkpoint is 626 GB, but a compute node's /tmp and /dev/shm are
+# separate 504G tmpfs mounts on 1134 GB of RAM (job 9158521).  Aegis spreads
+# the shards over both, symlinks them into /tmp/Ergo and keeps 200 GB of RAM
+# free for vLLM's workers (jobs 9158909 and 9159562 left 574 GB available).
+stage_dirs: [/tmp, /dev/shm]
+ram_headroom_gb: 200
 
 models:
   - model: ergo                 # also the served model name (--served-model-name ergo)
     instances: 1
     tensor_parallel_size: 4
     pipeline_parallel_size: 3   # 4 x 3 = 12 tiles: one instance per node
-    # Plain checkpoint directory (626 GB, 65 shards): broadcast-staged to
-    # /tmp/Ergo and served from there.  NOTE: compute-node /tmp is a 540 GB
-    # tmpfs (job 9158521 node facts), smaller than this checkpoint, so where
-    # it is staged is an open item for the Aegis staging work (#18).
+    # Plain checkpoint directory (626 GB, 65 shards): broadcast-staged over
+    # stage_dirs once per job and served from /tmp/Ergo.
     model_source: /lus/flare/projects/ModCon/ogokdemir/models/Ergo
     download_weights: false
-    startup_timeout: 1800       # cold start ~9-13 min from Lustre
+    startup_timeout: 1800       # 9-13 min from Lustre; ~2.5 min once staged
     # As serve_ergo.sh: no --dtype (config.json says bfloat16) and no
     # --trust-remote-code (no auto_map; the plugin provides the code).
     dtype: null
@@ -48,8 +53,10 @@ models:
       TORCH_COMPILE_DISABLE: "1"
       CCL_PROCESS_LAUNCHER: "None"   # the frameworks module sets pmix
       # VLLM_HOST_IP (HSN address) is set by the Aegis instance template.
-      # XPU decode graphs (1.26x single-stream decode): uncomment this, set
-      # enforce_eager: false and uncomment --compilation-config below.
+      # XPU decode graphs are 1.3-1.5x faster at low load but froze the engine
+      # with concurrent long contexts (Ergo-Aurora-Deploy#4), so agents are
+      # served eagerly.  To try them: uncomment this, set enforce_eager: false
+      # and uncomment --compilation-config below.
       # VLLM_XPU_ENABLE_XPU_GRAPH: "1"
     extra_vllm_args:
       - --max-model-len
@@ -65,8 +72,7 @@ models:
       - ergo
       - --reasoning-parser
       - ergo
-      # The JSON must reach vLLM as one argument: check how the instance
-      # template quotes extra_vllm_args before enabling.
+      # Aegis shell-quotes each entry, so the JSON reaches vLLM as one argument.
       # - --compilation-config
       # - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32,48,64]}'
 

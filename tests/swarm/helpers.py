@@ -78,9 +78,13 @@ def echo_item(
 
 
 def read_jsonl(path: Path) -> list[dict]:
+    """The records of a JSONL file, split on LF only: the runner writes
+    non-ASCII raw, and str.splitlines() would also break a record at the
+    U+0085, U+2028 or U+2029 inside one of its strings."""
     if not path.is_file():
         return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    text = path.read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.split("\n") if line.strip()]
 
 
 def is_alive(pid: int) -> bool:

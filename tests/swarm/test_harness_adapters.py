@@ -32,7 +32,9 @@ from exaforge.swarm.harness.base import (
     check_env_passthrough,
     harness_env,
 )
+from exaforge.swarm.harness.codex import _toml_str
 from exaforge.swarm.harness.hermes import HERMES_TOOL_NAMES, TOOLSET_TOOLS, TOOLSETS
+from exaforge.swarm.harness.streams import capture_file
 
 EP = EndpointRef("http://x1000c0s0b0n0.hsn.cm.aurora.alcf.anl.gov:8000", "ergo")
 TASK = AgentTask("item-1", "Do the thing.\nWith {braces} intact.", ("Bash", "Read"))
@@ -352,7 +354,11 @@ class TestCodex:
         assert config["model_provider"] == "exaforge"
         assert config["approval_policy"] == "never"
         assert config["sandbox_mode"] == "workspace-write"
-        assert config["sandbox_workspace_write"] == {"network_access": True}
+        # Commands may write the workspace (the cwd), temp space and HOME.
+        assert config["sandbox_workspace_write"] == {
+            "network_access": True,
+            "writable_roots": [cmd.env["HOME"]],
+        }
         provider = config["model_providers"]["exaforge"]
         assert provider["base_url"] == f"{EP.url}/v1"
         assert provider["wire_api"] == "responses"
@@ -373,6 +379,41 @@ class TestCodex:
         # the repository root): 0 bytes of project instructions.
         assert config["project_doc_max_bytes"] == 0
         assert "model_context_window" not in config  # unknown without preflight
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "/scratch/\U0001f9ea/home",
+            "caf\u00e9",
+            'q"b\\c',
+            "t\tn\nr\rb\bf\f",
+            "\x00\x1f\x7f",
+            "\x85\u2028\u2029",
+            "",
+        ],
+    )
+    def test_toml_strings_round_trip(self, value: str) -> None:
+        """Review of #31: the config's strings were written as JSON
+        (json.dumps), whose escape for a character beyond U+FFFF is a UTF-16
+        surrogate pair (\\ud83e\\uddea), which TOML refuses."""
+        assert tomllib.loads(f"k = {_toml_str(value)}")["k"] == value
+
+    def test_toml_refuses_invalid_unicode(self) -> None:
+        with pytest.raises(ValueError, match="not valid Unicode"):
+            _toml_str("/scratch/\udcff")  # a path byte that is not UTF-8
+
+    def test_non_bmp_scratch_path(self, tmp_path: Path) -> None:
+        """Review of #31: a workdir below a directory named with an emoji put
+        an invalid TOML escape into writable_roots, so Codex could not load
+        its config, and every workspace-write attempt failed."""
+        workdir = tmp_path / "scratch-\U0001f9ea" / "attempt"
+        ep = EndpointRef(EP.url, "model-\U0001f9ea")
+        cmd = CodexAdapter().build_command(TASK, ep, workdir)
+        text = (workdir / "codex_home" / "config.toml").read_text(encoding="utf-8")
+        config = tomllib.loads(text)
+        assert "\U0001f9ea" in cmd.env["HOME"]
+        assert config["sandbox_workspace_write"]["writable_roots"] == [cmd.env["HOME"]]
+        assert config["model"] == "model-\U0001f9ea"
 
     def test_context_window_from_preflight(self, tmp_path: Path) -> None:
         ep = EndpointRef(EP.url, "ergo", max_model_len=131072)
@@ -499,7 +540,7 @@ def _claude_envelope(**overrides: object) -> str:
         "permission_denials": [{"tool_name": "Write"}],
     }
     env.update(overrides)
-    return json.dumps(env)
+    return json.dumps(env, ensure_ascii=False)  # non-ASCII raw, as JSON.stringify
 
 
 class TestClaudeStyleParsing:
@@ -545,6 +586,21 @@ class TestClaudeStyleParsing:
         out = json.dumps(json.loads(_claude_envelope()), indent=2)
         assert ClaudeCodeAdapter().parse_result(0, out, "", tmp_path).ok
 
+    @pytest.mark.parametrize("eol", ["\n", "\r\n"])
+    @pytest.mark.parametrize("adapter", [OpenClaudeAdapter(), ClaudeCodeAdapter()])
+    def test_lf_framing(
+        self, adapter: OpenClaudeAdapter, eol: str, tmp_path: Path
+    ) -> None:
+        """Issue #28: the CLIs end the result line with LF and write non-ASCII
+        raw (JSON.stringify), so U+0085, U+2028 and U+2029 can sit inside its
+        strings.  str.splitlines() broke the line at them, and with a banner
+        line before it the result was unparseable.  CRLF still works."""
+        answer = 'one\x85two three {"a": 1}'
+        out = f"banner{eol}{_claude_envelope(result=answer)}{eol}"
+        assert " " in out  # raw, as the CLIs write it
+        result = adapter.parse_result(0, out, "", tmp_path)
+        assert result.ok and not result.malformed and result.answer == answer
+
     @pytest.mark.parametrize(
         "stdout", ["", "garbage {not json", '{"type": "assistant"}']
     )
@@ -555,7 +611,8 @@ class TestClaudeStyleParsing:
 
 class TestCodexParsing:
     def _events(self, *events: dict) -> str:
-        return "\n".join(json.dumps(e) for e in events) + "\n"
+        """Codex's JSONL: one event per LF, non-ASCII raw (as serde_json)."""
+        return "\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n"
 
     def test_success_prefers_last_message_file(self, tmp_path: Path) -> None:
         (tmp_path / "last_message.txt").write_text("final from file")
@@ -588,6 +645,25 @@ class TestCodexParsing:
         )
         result = CodexAdapter().parse_result(0, out, "", tmp_path)
         assert result.ok and result.answer == "from events" and result.usage is None
+
+    def test_lf_framing(self, tmp_path: Path) -> None:
+        """Codex frames its JSONL with LF and writes non-ASCII raw (serde_json),
+        so U+0085, U+2028 and U+2029 inside a string are no line breaks.  Read
+        from the stdout given (no capture file), str.splitlines() broke the
+        agent_message line and the answer was lost."""
+        text = 'one\x85two\u2028three\u2029{"a": 1}'
+        out = self._events(
+            {"type": "thread.started", "thread_id": "t1"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+            {
+                "type": "turn.completed",
+                "usage": {"input_tokens": 10, "output_tokens": 3},
+            },
+        )
+        assert "\u2028" in out  # raw, as Codex writes it
+        result = CodexAdapter().parse_result(0, out, "", tmp_path)
+        assert result.ok and result.answer == text
+        assert result.usage is not None and result.usage.total == 13
 
     def test_turn_failed(self, tmp_path: Path) -> None:
         out = self._events(
@@ -841,7 +917,9 @@ class TestPiParsing:
         draft = _pi_message("draft", stop="toolUse")
         huge = _pi_message("x" * (1 << 20))
         out = _pi_events(start, draft, start, huge, SETTLED)
-        (tmp_path / "stdout.txt").write_text(out)  # the runner's capture
+        capture = capture_file(tmp_path)  # the runner's capture
+        capture.parent.mkdir()
+        capture.write_text(out)
         result = PiAdapter().parse_result(0, out[-1000:], "", tmp_path)  # a tail
         assert not result.ok and "not read in full" in result.error  # retried
         assert result.meta["oversized_lines_skipped"] == 1

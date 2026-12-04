@@ -136,10 +136,11 @@ Each agent gets a default-deny environment: only `PATH`, locale, `TZ`, `TERM`,
 `TMPDIR`, user and proxy variables are inherited, plus any names listed in the
 bundle's `agent.env_passthrough` or with `--env-passthrough NAME`. Tokens such
 as `HF_TOKEN` are never passed by default. On top of that it gets explicit
-endpoint settings, its own empty home in a per-agent workdir, the prompt on
-stdin, and the endpoint host added to `no_proxy` (harnesses honour
-`HTTPS_PROXY`, and the facility proxy cannot reach the endpoints). Agents still
-run with your file-system permissions; see the security model in
+endpoint settings, its own empty home and working directory in a per-agent
+workdir, the prompt on stdin, and the endpoint host added to `no_proxy`
+(harnesses honour `HTTPS_PROXY`, and the facility proxy cannot reach the
+endpoints). Agents still run with your file-system permissions; see the
+security model in
 [docs/writing-a-task.md](docs/writing-a-task.md#security-model).
 
 **Endpoints** (`--endpoints`): a plain Aegis endpoints file (one `host:port`
@@ -348,7 +349,8 @@ ExaForge talks to any OpenAI-compatible endpoint, and Aegis launches them.
 Per-model launch settings live in `configs/aegis_configs/`. For example,
 `ergo.yaml` and `ergo_16.yaml` run Amazon Ergo as one TP=4 x PP=3 instance per
 node, using the per-model Aegis fields (`pipeline_parallel_size`, `env`, `numa`,
-`prewarm`, ...) of the Aegis `ergo-support` branch.
+`prewarm`, ...) and the multi-target weight staging (`stage_dirs`) of Aegis
+e8704d5 or later, the version pinned in `pyproject.toml`.
 
 Without Aegis, `scripts/spike_vllm_multinode.pbs` starts the same servers from the
 ALCF `frameworks` module, then checks them: time to healthy, tool calls on every

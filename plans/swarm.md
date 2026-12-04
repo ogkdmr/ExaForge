@@ -368,6 +368,57 @@ Worktree `~/wt/exaforge-harness`, branch `more-harnesses` off main `c44a595`. Lo
   - **Healthcheck:** the executable is reported by absolute path, as a relative PATH entry had broken Codex's sandbox probe (d982cd3).
   - Tests: 691 pass, 44 opt-in skipped; with `EXAFORGE_SWARM_REAL_HARNESS=1` the real-harness suite passes 44/44 (all five CLIs, `strace` included). Node job 9159674 (the five harnesses against Ergo, at 8fe9778) ended with exit status 0.
 
+### 2026-12-04 (later): 16 Ergo endpoints launched by Aegis, five-harness swarm over all of them (job 9159761; #18, #19)
+- **Setup:**
+  - `configs/aegis_configs/ergo_16.yaml`, which needed a fix first (c1c5f19). Loaded by Aegis's own parser, the configs had `stage_dirs: [/tmp]`, the default, and 626 GB does not fit one 504G tmpfs, so they now stage over `[/tmp, /dev/shm]` as Aegis's `configs/ergo.yaml` does.
+  - Aegis e8704d5 (env `aegis-ergo`), and ExaForge at this branch: `more-harnesses` abe9d36 plus the config fix.
+  - The job is Ergo-Aurora-Deploy's `scripts/pbs_aegis_validate.sh` (its PR #19): parallel probes, then `SWARM=1`. 16 nodes on `debug-scaling`, 29m45s walltime.
+- **Staging:**
+  - 626.1 GB went to all 16 nodes in 883.9 s: `/tmp` 442.8 s (0.66 GiB/s) and `/dev/shm` 439.9 s (0.67 GiB/s), one after the other.
+  - On 1 node it was 415.7 s and 415.9 s (job 9159562), so 16× the nodes cost 6% more.
+  - 575.0 GB of MemAvailable was left per node (`ram_headroom_gb` 200).
+- **Startup:** all 16 instances were healthy about 150 s after staging (`aegis launch` exited 0 after 1040 s).
+- **Probes, all 16 endpoints at once:** Ergo's `probe_api.py` (12 checks: chat, `/v1/responses`, `/v1/messages`) and `vllm_probe.py smoke --expect-reasoning` gave 0 failures (192/192 probe_api checks).
+- **Swarm:**
+  - 64 toy tasks per harness (the toy words ×8 under fresh ids), `-k 32` from the head node, every endpoint a `BASE_URL`. Each endpoint got 2–6 tasks per harness.
+  - Median task time: openclaude 20 s, claude_code 18 s, codex 34 s; Codex's p90 was 343 s, from its timeouts.
+
+  | Harness | OK | Quarantined | Why |
+  |---|---|---|---|
+  | openclaude | 63/64 | 1 invalid | One-turn answer: a tool call's arguments came back as text (`{"command":...}}`); Ergo-Aurora-Deploy#20 |
+  | claude_code | 60/64 | 4 invalid | Four one-turn answers without the Bash tool; the word was reversed wrongly in the model's head |
+  | codex | 57/64 | 2 invalid, 2 no answer, 2 timeouts, 1 failed | The first wave of 32 simultaneous starts all failed: 17 aborted in about 2 s with a Rust panic, 15 printed nothing for 300 s. Retries mostly passed (#29). The 2 "no answer" tasks ran the command, then ended without a final message (Ergo-Aurora-Deploy#20) |
+  | pi | 64/64 | 0 | |
+  | hermes | 64/64 | 0 | |
+
+- **Servers:** no errors in any vLLM log, and every request returned 200: 388 chat completions, 160 `/v1/responses` and 122 `/v1/messages?beta=true`.
+- **Meaning:**
+  - #18's acceptance is met: Ergo is broadcast-staged and served from tmpfs on 1 and 16 nodes, with staging time, headroom and startup recorded here.
+  - #19's acceptance is met: 16 endpoints launched by Aegis, the probe passing on all of them, and OpenClaude tasks completing end to end.
+  - The job's exit status 1 came from the script counting wrong answers as failures.
+- **New issues:** #29 (Codex concurrent start-up) and Ergo-Aurora-Deploy#20 (a leaked tool call and missing final answers).
+- **Next:**
+  - Concurrent staging (Aegis branch `concurrent-staging`, `stage_streams`) to cut the 884 s;
+  - #29;
+  - Ergo-Aurora-Deploy#20;
+  - a larger swarm with real tasks.
+
+### 2026-12-04 (later still): runner capture out of the agent's cwd, LF-only Claude JSON (#28, branch `runner-capture` from `more-harnesses`)
+- **Why:** issue #28, found during the review of #25. Every harness ran in its attempt's workdir, where the runner captured `stdout.txt`/`stderr.txt`, so an agent's `./stdout.txt` or `rm -rf ./*` replaced the capture, and with it the answer and the usage. And `_claude_json` split stdout with `str.splitlines()`, which also breaks at U+0085/U+2028/U+2029; Node writes those raw inside JSON strings, so such an answer ended malformed after any banner line.
+- **Done** (each regression test failed on the code before its fix):
+  - **Layout** (b36fa86): `attempt<N>/` holds `_runner/` (the capture), `work/` (the agent's cwd, empty at the start) and the adapter's files where they were (prompt, `home/`, config dirs). Codex and Pi read the capture through `streams.capture_file`. Traced and unchanged: bundles never see the workdir; resume and quarantine; the job identity (no layout in it); #26's cleanup and modes (both new directories are `0700`).
+  - **Codex sandbox** (b641402): HOME is a `writable_roots` entry, so `workspace-write` still lets commands write it now that it is beside the cwd; the capture and `CODEX_HOME` are no longer writable to them. `--strict-config` accepts the key; the sandbox cannot run on Aurora, so this is unexercised.
+  - **LF framing** (83db2e8, a85a2b8): Claude-style output and Codex's no-file fallback split on LF only, like Pi's since 7180a90. The fake and the test helpers write non-ASCII raw, as the CLIs do (deca5a2); with `\u` escapes no test could see the bug.
+  - **Real harnesses** (0119fdc): a command that deletes and rewrites `./stdout.txt`/`./stderr.txt` must run in `work/` and leave an `ok` result with usage. With the old layout all five CLIs failed (Codex silently lost its usage).
+- **Learned:** Codex 0.173 refuses `rm -f` from the model ("rm -f style commands are not permitted"), even with `danger-full-access`.
+- **Open:** an agent that means to can still reach `../_runner`. The scheduler's metrics parser still uses `splitlines()` on vLLM's text (not harness output; `exaforge merge` and `readers/jsonl.py`: see the follow-up below).
+- Tests: 745 pass, 49 opt-in skipped; with `EXAFORGE_SWARM_REAL_HARNESS=1` the real-harness suite passes 49/49. No node run yet: nothing here depends on the model, but a toy swarm of all five harnesses against Ergo at the branch head would confirm it there.
+- **Follow-up after the review of #31** (Copilot; each regression test failed on the code before its fix). Node job 9159835 had passed at 7439e13: the five harnesses 8/8 against Ergo.
+  - **TOML strings** (305e8be): `_toml_str` wrote Codex's `config.toml` strings with `json.dumps`, whose escape for a character beyond U+FFFF is a UTF-16 surrogate pair, which TOML refuses. With an emoji in the scratch path every `workspace-write` attempt stopped at "Error loading config.toml", as b641402 had put HOME in `writable_roots`. It now writes TOML basic strings (ASCII, `\U` beyond U+FFFF, byte for byte as before otherwise) and refuses a lone surrogate; the real Codex loads such a config under `--strict-config`.
+  - **Unicode line breaks in JSONL** (45229cf, e17fce9): since 83db2e8 an accepted answer can hold U+0085/U+2028/U+2029, which the runner wrote raw. `exaforge merge` (`str.splitlines()`) cut such records into invalid fragments and the JSONL reader skipped them. The runner's writer (`jsonl_line`) now escapes the three (the same JSON, one line to every reader), and merge and the reader split on LF only (CRLF still reads). End to end, a run with such answers, merged and read back, gives its records exactly.
+  - Tests: 759 pass, 50 opt-in skipped; with `EXAFORGE_SWARM_REAL_HARNESS=1` the real-harness suite passes 50/50. One run, at a login-node load average near 90, failed `test_detached_tool_children_are_swept[hermes-timed_out]`: Hermes had not reached its tool call within that case's 8 s budget. It passed on the rerun.
+- **Follow-up after round 2 of the review of #31** (e7ea0ba): JSONL records without an ID are named `<stem>_<n>` after their line, and checkpoints hold those names. e17fce9's LF-only split had renumbered files whose records hold U+0085/U+2028/U+2029, so resuming from an older checkpoint could redo one record and skip another. The reader still splits on LF, but numbers lines as `str.splitlines()` did: every record the old reader parsed keeps its ID, and one it could not parse gets a number no record had. Tests: 765 pass, 50 opt-in skipped; real-harness 50/50.
+
 ### 2026-12-04 (evening): Codex agents started together ran out of threads (#29, branch `codex-concurrency`)
 - **Context:** branch `codex-concurrency` from `more-harnesses` (PR #25, abe9d36). Login node only (aurora-uan-0011, 104 CPUs); no PBS job was run.
 - **Symptom** (node job 9159761: one 208-thread node at `-k 32`, 64 toy tasks over 16 Ergo endpoints, Codex CLI 0.173.0): all 32 Codex agents of the first wave failed their first attempt. 17 aborted within ~2 s (exit −6, no event on stdout, stderr ending in "panic in a destructor during cleanup ... aborting"), 15 printed nothing for 300 s and were killed at the budget. The retries nearly all passed (57/64 ok). Never at `-k 4`, never with the other four harnesses, whose quarantined items in that job are wrong Ergo answers.

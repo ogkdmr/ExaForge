@@ -193,7 +193,10 @@ def merge(
     total_lines = 0
     with open(output_file, "w", encoding="utf-8") as out:
         for shard in shards:
-            for line in shard.read_text().strip().splitlines():
+            # LF only, as JSONL is framed: a record's strings may hold U+0085,
+            # U+2028 or U+2029 raw, and str.splitlines() splits at those too.
+            # strip() takes the CR of a CRLF line end.
+            for line in shard.read_text(encoding="utf-8").split("\n"):
                 line = line.strip()
                 if line:
                     out.write(line + "\n")

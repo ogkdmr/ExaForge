@@ -73,6 +73,13 @@ RESERVED_ENV: frozenset[str] = frozenset({"HOME"})
 #: Set by the runner in every harness environment, unique per attempt.
 MARKER_ENV = "EXAFORGE_SWARM_AGENT"
 
+#: The agent's working directory inside the attempt's workdir: the runner
+#: creates it empty and starts the harness there.  It is the agent's, which
+#: may write, move or delete anything in it, so adapters keep their files
+#: (prompt, HOME, harness config) beside it in the workdir, as the runner
+#: keeps its capture (:data:`~exaforge.swarm.harness.streams.RUNNER_DIR`).
+AGENT_CWD = "work"
+
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 #: One exact tool name, as an allowlist entry: letters, digits and ``_``
@@ -132,8 +139,9 @@ class EndpointRef:
 
 @dataclass
 class HarnessCommand:
-    """What the runner executes: ``argv`` with ``env``, cwd = workdir,
-    stdin from ``stdin_path`` (the prompt file)."""
+    """What the runner executes: ``argv`` with ``env``, in the agent's
+    working directory (``workdir / AGENT_CWD``), stdin from ``stdin_path``
+    (the prompt file)."""
 
     argv: list[str]
     env: dict[str, str]
@@ -236,7 +244,9 @@ class HarnessAdapter(ABC):
         """Build the command for one agent run.
 
         May write files into *workdir* (the prompt, an isolated home,
-        harness config).  Must not start processes.
+        harness config), but never into ``workdir / AGENT_CWD``: the harness
+        runs there, and its agent may overwrite or delete anything in it.
+        Must not start processes.
         """
 
     @abstractmethod
@@ -244,7 +254,9 @@ class HarnessAdapter(ABC):
         self, returncode: int, stdout: str, stderr: str, workdir: Path
     ) -> HarnessResult:
         """Parse a finished run's output (and any files it left in
-        *workdir*) into a :class:`HarnessResult`."""
+        *workdir*) into a :class:`HarnessResult`.  *stdout* is the tail of
+        the runner's capture; the whole of it is at
+        :func:`~exaforge.swarm.harness.streams.capture_file`."""
 
     def check_tools(self, tools: Sequence[str]) -> list[str]:
         """Return warnings about a tool allowlist this harness cannot
@@ -345,9 +357,10 @@ class HarnessAdapter(ABC):
 
 
 def require_absolute(workdir: Path) -> Path:
-    """Refuse a relative workdir.  The harness runs with the workdir as its
-    cwd, so every path an adapter derives from it (HOME, CODEX_HOME, output
-    files) must be absolute or it would resolve beneath the workdir again."""
+    """Refuse a relative workdir.  The harness runs in a directory below it
+    (:data:`AGENT_CWD`), so every path an adapter derives from the workdir
+    (HOME, CODEX_HOME, output files) must be absolute, or it would resolve
+    beneath that directory instead."""
     if not Path(workdir).is_absolute():
         raise ValueError(f"workdir must be an absolute path, got {str(workdir)!r}")
     return Path(workdir)

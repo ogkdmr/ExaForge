@@ -26,7 +26,7 @@ What the mock showed, and why the flags are what they are:
 * A last assistant message without text (only thinking blocks) is a
   failed attempt, which the runner retries.
 * The runner hands adapters only the tail of a long stdout, so
-  :meth:`parse_result` reads the whole ``stdout.txt`` line by line
+  :meth:`parse_result` reads the runner's whole capture line by line
   (:func:`~exaforge.swarm.harness.streams.iter_lines`), keeping running
   totals: usage and failures anywhere in the stream count.  An assistant
   message that started but could not be read in full (a line over 1 MiB)
@@ -78,7 +78,7 @@ from exaforge.swarm.harness.base import (
     TokenUsage,
     require_absolute,
 )
-from exaforge.swarm.harness.streams import STDOUT_FILE, iter_lines, json_event
+from exaforge.swarm.harness.streams import capture_file, iter_lines, json_event
 from exaforge.swarm.private import private_dir, write_private
 
 PROVIDER_ID = "exaforge"
@@ -234,7 +234,7 @@ class PiAdapter(HarnessAdapter):
         # keeping running totals.  Pi frames records with LF only, as
         # iter_lines splits; str.splitlines() would also split on
         # U+2028/U+2029, which are valid inside JSON strings.
-        stream = workdir / STDOUT_FILE
+        stream = capture_file(workdir)  # the runner's whole stdout
         lines: Iterable[str | None] = (
             iter_lines(stream) if stream.is_file() else stdout.split("\n")
         )

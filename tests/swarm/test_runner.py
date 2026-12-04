@@ -34,6 +34,7 @@ from exaforge.swarm.runner import (
     BadLine,
     RunnerConfig,
     item_key,
+    jsonl_line,
     load_done_ids,
     read_items,
 )
@@ -577,6 +578,47 @@ async def test_line_separators_in_the_answer(
     word = "w-s1"
     expected = word + "".join(sep + word for sep in "\x85\u2028\u2029")
     assert results[0]["result"] == {"echo": expected}
+    # Review of #31: one record, one line, also to str.splitlines().
+    text = (runner.out_dir / "results.jsonl").read_text(encoding="utf-8")
+    assert len(text.splitlines()) == 1
+
+
+def test_jsonl_lines_escape_unicode_line_breaks() -> None:
+    """Review of #31: the runner wrote U+0085, U+2028 and U+2029 raw, valid
+    inside JSON strings but line breaks to str.splitlines(), so readers that
+    split that way (exaforge merge did) cut the record into fragments."""
+    record = {
+        "answer": "a\x85b\u2028c\u2029d",
+        "key\u2028": ["\u2029"],
+        "other": "caf\u00e9 \U0001f9ea",
+    }
+    line = jsonl_line(record)
+    assert line.endswith("\n") and len(line.splitlines()) == 1
+    assert not set("\x85\u2028\u2029") & set(line)
+    assert json.loads(line) == record
+    assert "caf\u00e9 \U0001f9ea" in line  # the rest stays readable
+
+
+async def test_quarantine_lines_escape_unicode_line_breaks(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    """A quarantined record also carries the raw stdout tail and the answer:
+    one line to str.splitlines() too, and the same record once decoded."""
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        OpenClaudeAdapter(fake_harness),
+        max_tokens=1000,  # the fake reports 1234
+    )
+    await runner.run([echo_item("q1", mode="separators")])
+    text = (runner.out_dir / "quarantine.jsonl").read_text(encoding="utf-8")
+    (line,) = text.splitlines()
+    record = json.loads(line)
+    assert record["status"] == "budget_exceeded"
+    word = "w-q1"
+    separated = word + "".join(sep + word for sep in "\x85\u2028\u2029")
+    assert json.loads(record["answer"]) == {"echo": separated}
+    assert separated in record["stdout"]  # the harness's own JSON, raw
 
 
 SECRETS = {

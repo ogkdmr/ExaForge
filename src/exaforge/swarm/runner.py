@@ -99,6 +99,11 @@ _READ_LIMIT = 16 << 20
 #: in uninterruptible I/O (e.g. on a hung filesystem) only dies once the I/O
 #: returns; the runner must not hang with it.
 _REAP_TIMEOUT_S = 30.0
+#: Raw inside a JSON string, but line breaks to str.splitlines() and other
+#: Unicode-aware line readers: written as \u escapes (see jsonl_line).
+_LINE_BREAK_ESCAPES = str.maketrans(
+    {"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}
+)
 
 
 @dataclass
@@ -734,7 +739,7 @@ class AgentRunner:
     @staticmethod
     def _write(fh: IO[str] | None, record: dict[str, Any]) -> None:
         assert fh is not None, "output files are only open during run()"
-        fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        fh.write(jsonl_line(record))
         fh.flush()
 
     def _summary(
@@ -764,6 +769,17 @@ class AgentRunner:
             "workdir_root": str(self.work_root),
             "scheduler": self.scheduler.stats(),
         }
+
+
+def jsonl_line(record: dict[str, Any]) -> str:
+    """*record* as one line of ``results.jsonl`` or ``quarantine.jsonl``:
+    JSON with non-ASCII characters raw, so answers stay readable, except
+    U+0085, U+2028 and U+2029.  JSON allows those raw inside strings, which
+    is where an answer holds them, but readers that split on every Unicode
+    line break (``str.splitlines()``) cut the record there.  As ``\\u``
+    escapes they are the same JSON, one record per line to every reader."""
+    text = json.dumps(record, ensure_ascii=False, default=str)
+    return text.translate(_LINE_BREAK_ESCAPES) + "\n"
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float | None:

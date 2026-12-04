@@ -40,8 +40,10 @@ import yaml
 from typer.testing import CliRunner
 
 from exaforge.cli import app
+from exaforge.swarm.harness.base import AGENT_CWD
 from exaforge.swarm.harness.codex import CodexAdapter
 from exaforge.swarm.harness.hermes import TOOLSET_TOOLS
+from exaforge.swarm.harness.streams import capture_file
 from tests.swarm.helpers import (
     check_swept_child,
     killing_detached_child,
@@ -107,6 +109,7 @@ def swarm_run(
     port: int,
     timeout: float = 120,
     workdir_root: Path | None = None,
+    extra: tuple[str, ...] = (),
 ):
     endpoints = tmp_path / "aegis_endpoints.txt"
     endpoints.write_text(f"127.0.0.1:{port}\n")
@@ -135,6 +138,7 @@ def swarm_run(
             str(tmp_path / "out"),
             "--workdir-root",
             str(workdir_root or tmp_path / "work"),
+            *extra,
         ],
     )
 
@@ -256,6 +260,49 @@ def test_agent_commands_get_the_agent_environment(
     assert path.endswith(os.environ["PATH"]), path
     assert ld_path == "unset"
     assert hostile_env.requests == []
+
+
+@pytest.mark.parametrize("harness", sorted(HARNESSES))
+def test_agent_commands_cannot_clobber_the_capture(
+    tmp_path: Path, hostile_env: DenyProxy, harness: str
+) -> None:
+    """Issue #28: the shell tool runs in the agent's own working directory,
+    not where the runner captures the CLI's output, so a command that
+    deletes and rewrites ./stdout.txt and ./stderr.txt leaves the capture
+    (the answer, the usage) alone, and the runner leaves the agent's files."""
+    binary = find_binary(harness)
+    if binary is None:
+        pytest.skip(f"{harness} is not installed")
+    prompt = (
+        "# Capture probe\nItem: {id}\nWord: {word}\n"
+        # Not rm -f, which Codex refuses to run ("rm -f style commands are
+        # not permitted"); there is nothing to remove in the agent's cwd.
+        "Run: rm stdout.txt stderr.txt 2>/dev/null; printf mine > stdout.txt; "
+        "printf mine > stderr.txt; pwd\n"
+    )
+    bundle, items = probe_bundle(tmp_path, prompt, harness, binary)
+    with MockEndpoint() as mock:
+        result = swarm_run(
+            tmp_path,
+            bundle,
+            items,
+            harness,
+            binary,
+            mock.port,
+            extra=("--keep-workdirs",),
+        )
+    assert result.exit_code == 0, result.output
+    out = tmp_path / "out"
+    assert read_jsonl(out / "quarantine.jsonl") == []
+    (record,) = read_jsonl(out / "results.jsonl")
+    if harness != "openclaude":  # it reports no usage (see its adapter)
+        assert record["usage"] and record["usage"]["total_tokens"]
+    workdir = Path(record["attempt_log"][0]["workdir"])
+    cwd = Path(json.loads(record["result"])["reversed"])  # what pwd printed
+    assert cwd.resolve() == (workdir / AGENT_CWD).resolve()
+    assert (cwd / "stdout.txt").read_text() == "mine"
+    assert (cwd / "stderr.txt").read_text() == "mine"
+    assert capture_file(workdir).read_text() not in ("", "mine")
 
 
 # Started in the background where the shell tool can do that, then read

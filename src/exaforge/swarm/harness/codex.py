@@ -74,6 +74,7 @@ from exaforge.swarm.harness.base import (
     require_absolute,
 )
 from exaforge.swarm.harness.streams import STDOUT_FILE, iter_lines
+from exaforge.swarm.private import private_dir, write_private
 
 PROVIDER_ID = "exaforge"
 KEY_ENV = "EXAFORGE_SWARM_API_KEY"
@@ -198,11 +199,8 @@ class CodexAdapter(HarnessAdapter):
     def build_command(
         self, task: AgentTask, endpoint: EndpointRef, workdir: Path
     ) -> HarnessCommand:
-        codex_home = require_absolute(workdir) / "codex_home"
-        codex_home.mkdir(parents=True, exist_ok=True)
-        (codex_home / "config.toml").write_text(
-            self.render_config(endpoint), encoding="utf-8"
-        )
+        codex_home = private_dir(require_absolute(workdir) / "codex_home")
+        write_private(codex_home / "config.toml", self.render_config(endpoint))
         env = self.base_env(task, endpoint, workdir)
         env["CODEX_HOME"] = str(codex_home)
         env[KEY_ENV] = self.api_key
@@ -218,7 +216,7 @@ class CodexAdapter(HarnessAdapter):
         ]
         if task.json_schema is not None:
             schema_path = workdir / SCHEMA_FILE
-            schema_path.write_text(json.dumps(task.json_schema), encoding="utf-8")
+            write_private(schema_path, json.dumps(task.json_schema))
             argv += ["--output-schema", str(schema_path)]
         argv += self.extra_args
         argv.append("-")  # read the prompt from stdin
@@ -337,8 +335,7 @@ class CodexAdapter(HarnessAdapter):
             network = "true" if self.network_access else "false"
             policy += ["-c", f"sandbox_workspace_write.network_access={network}"]
         with tempfile.TemporaryDirectory(prefix="exaforge-codex-probe-") as tmp:
-            home = Path(tmp) / "home"
-            home.mkdir()
+            home = private_dir(Path(tmp) / "home")
             try:
                 proc = subprocess.run(
                     [

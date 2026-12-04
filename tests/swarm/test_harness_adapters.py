@@ -1424,6 +1424,31 @@ def test_executable_paths_are_made_absolute(
 
 
 @pytest.mark.parametrize("adapter", ALL_ADAPTERS)
+def test_generated_files_are_owner_only(adapter: type, tmp_path: Path) -> None:
+    """What an adapter writes for an agent (its config with the endpoint and
+    key variable, Hermes's environment profile, the schema, the prompt) is
+    0600 in 0700 directories, whatever the umask, like the runner's own
+    files (exaforge.swarm.private)."""
+    workdir = tmp_path / "attempt"
+    workdir.mkdir(mode=0o700)
+    task = AgentTask("i", "p", ("Bash",), {"type": "object"})
+    old = os.umask(0)
+    try:
+        instance = adapter()
+        if isinstance(instance, HermesAdapter):
+            instance.version = "0.19.0"  # so it writes its update-check cache
+        instance.build_command(task, EP, workdir)
+    finally:
+        os.umask(old)
+    loose = {
+        str(p.relative_to(workdir)): oct(stat.S_IMODE(p.stat().st_mode))
+        for p in workdir.rglob("*")
+        if stat.S_IMODE(p.stat().st_mode) != (0o700 if p.is_dir() else 0o600)
+    }
+    assert loose == {}
+
+
+@pytest.mark.parametrize("adapter", ALL_ADAPTERS)
 def test_generated_paths_are_absolute(adapter: type, tmp_path: Path) -> None:
     task = AgentTask("i", "p", ("Bash",), {"type": "object"})
     cmd = adapter().build_command(task, EP, tmp_path)

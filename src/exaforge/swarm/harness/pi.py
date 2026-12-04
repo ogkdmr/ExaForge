@@ -70,6 +70,7 @@ from exaforge.swarm.harness.base import (
     TokenUsage,
     require_absolute,
 )
+from exaforge.swarm.private import private_dir, write_private
 
 PROVIDER_ID = "exaforge"
 KEY_ENV = "EXAFORGE_SWARM_API_KEY"
@@ -175,10 +176,10 @@ class PiAdapter(HarnessAdapter):
     def build_command(
         self, task: AgentTask, endpoint: EndpointRef, workdir: Path
     ) -> HarnessCommand:
-        agent_dir = require_absolute(workdir) / "pi_agent"
-        agent_dir.mkdir(parents=True, exist_ok=True)
-        (agent_dir / "models.json").write_text(
-            json.dumps(self.render_models(endpoint), indent=2), encoding="utf-8"
+        agent_dir = private_dir(require_absolute(workdir) / "pi_agent")
+        write_private(
+            agent_dir / "models.json",
+            json.dumps(self.render_models(endpoint), indent=2),
         )
         env = self.base_env(task, endpoint, workdir)
         env[KEY_ENV] = self.api_key

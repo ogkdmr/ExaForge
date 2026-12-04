@@ -88,7 +88,6 @@ What the mock showed, and why the settings are what they are:
 from __future__ import annotations
 
 import json
-import os
 import re
 import shlex
 import shutil
@@ -112,6 +111,7 @@ from exaforge.swarm.harness.base import (
     TokenUsage,
     require_absolute,
 )
+from exaforge.swarm.private import private_dir, write_private
 
 PROVIDER_ID = "exaforge"
 KEY_ENV = "EXAFORGE_SWARM_API_KEY"
@@ -257,15 +257,6 @@ def _describe(extra: dict[str, list[str]]) -> str:
         + ", ".join(f"{t} ({claude[t]})" if t in claude else t for t in more)
         for toolset, more in extra.items()
     )
-
-
-def write_private(path: Path, text: str) -> None:
-    """Write *text* to *path*, readable by the owner only (mode 0600,
-    whatever the umask, also when the file already exists)."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        os.fchmod(fh.fileno(), 0o600)
-        fh.write(text)
 
 
 def restore_env_script(env: dict[str, str]) -> str:
@@ -427,8 +418,7 @@ class HermesAdapter(HarnessAdapter):
                 "takes it as one command-line argument, which Linux limits to "
                 f"{MAX_ARG_BYTES} bytes"
             )
-        hermes_home = require_absolute(workdir) / "hermes_home"
-        hermes_home.mkdir(parents=True, exist_ok=True)
+        hermes_home = private_dir(require_absolute(workdir) / "hermes_home")
         env = self.base_env(task, endpoint, workdir)
         env["HERMES_HOME"] = str(hermes_home)
         # The bash Hermes runs foreground commands with; only bash reads the
@@ -437,22 +427,21 @@ class HermesAdapter(HarnessAdapter):
         # Hermes keeps its terminal snapshot (the agent's environment) in
         # $TMPDIR and removes it only on a clean exit: keep it in the
         # workdir, which the runner deletes after every attempt.
-        tmp = hermes_home.parent / "tmp"
-        tmp.mkdir(mode=0o700, exist_ok=True)
-        env["TMPDIR"] = str(tmp)
+        env["TMPDIR"] = str(private_dir(hermes_home.parent / "tmp"))
         env_script = Path(env["HOME"]) / ENV_SCRIPT
         write_private(env_script, restore_env_script(env))  # holds credentials
         env[KEY_ENV] = self.api_key  # in the environment only, not in a file
-        (hermes_home / "config.yaml").write_text(
+        write_private(
+            hermes_home / "config.yaml",
             yaml.safe_dump(
                 self.render_config(endpoint, toolsets, env_script, task.tools)
             ),
-            encoding="utf-8",
         )
         if self.version:
             # Hermes's own 6-hour cache: "checked just now", so no agent asks
             # PyPI for a newer version (there is no setting to turn it off).
-            (hermes_home / ".update_check").write_text(
+            write_private(
+                hermes_home / ".update_check",
                 json.dumps(
                     {
                         "ts": time.time(),
@@ -461,7 +450,6 @@ class HermesAdapter(HarnessAdapter):
                         "ver": self.version,
                     }
                 ),
-                encoding="utf-8",
             )
         self.write_prompt(task, workdir)  # kept with the workdir for the record
         argv = [

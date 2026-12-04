@@ -166,9 +166,10 @@ def emit_hermes(
         " output_tokens INT, cache_read_tokens INT, api_call_count INT,"
         " tool_call_count INT)"
     )
-    con.execute(
+    con.execute(  # the columns Hermes 0.19's messages table has and the adapter reads
         "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id TEXT,"
-        " role TEXT, content TEXT, finish_reason TEXT)"
+        " role TEXT, content TEXT, finish_reason TEXT, tool_calls TEXT,"
+        " active INTEGER NOT NULL DEFAULT 1)"
     )
     con.execute(
         "INSERT INTO sessions VALUES (?, ?, ?, 0, 2, 1)",
@@ -176,7 +177,8 @@ def emit_hermes(
     )
     con.execute(
         "INSERT INTO messages (session_id, role, content, finish_reason)"
-        " VALUES ('fake-session', 'assistant', ?, ?)",
+        " VALUES ('fake-session', 'user', 'the prompt', NULL),"
+        " ('fake-session', 'assistant', ?, ?)",
         (content, finish),
     )
     con.commit()

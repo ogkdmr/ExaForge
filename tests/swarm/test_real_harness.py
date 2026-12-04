@@ -346,7 +346,7 @@ def test_detached_tool_children_are_swept(
 @pytest.mark.parametrize(
     "final, reason",
     [
-        ("empty", "no final answer"),
+        ("empty", "empty_response_exhausted"),  # Hermes's own turn-end reason
         ("truncated", "cut off at the output token limit"),
     ],
 )

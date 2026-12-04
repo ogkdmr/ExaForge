@@ -1010,20 +1010,29 @@ class TestHermes:
         assert "Teleport" in warning
 
 
-def _hermes_db(path: Path, final: tuple[str, str] | None = None, **row: object) -> None:
-    """A Hermes state.db with session s1 (and, if given, its last assistant
-    message: content and finish_reason)."""
+def _hermes_db(
+    path: Path,
+    final: tuple[str, str] | None = None,
+    messages: list[tuple[str, str | None, str | None, str | None]] | None = None,
+    **row: object,
+) -> None:
+    """A Hermes state.db with session s1 and its saved messages: *messages*
+    as (role, content, finish_reason, tool_calls), or the prompt followed by
+    *final* (the answer's content and finish_reason)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(path)
     if final is not None:
+        messages = [("user", "the prompt", None, None), ("assistant", *final, None)]
+    if messages is not None:
         con.execute(
             "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT,"
-            " role TEXT, content TEXT, finish_reason TEXT)"
+            " role TEXT, content TEXT, finish_reason TEXT, tool_calls TEXT,"
+            " active INTEGER NOT NULL DEFAULT 1)"
         )
-        con.execute(
-            "INSERT INTO messages (session_id, role, content, finish_reason)"
-            " VALUES ('s1', 'user', 'the prompt', NULL), ('s1', 'assistant', ?, ?)",
-            final,
+        con.executemany(
+            "INSERT INTO messages (session_id, role, content, finish_reason,"
+            " tool_calls) VALUES ('s1', ?, ?, ?, ?)",
+            messages,
         )
     con.execute(
         "CREATE TABLE sessions (id TEXT PRIMARY KEY, input_tokens INT,"
@@ -1052,7 +1061,7 @@ def _hermes_db(path: Path, final: tuple[str, str] | None = None, **row: object) 
 
 class TestHermesParsing:
     def test_success_with_usage_from_state_db(self, tmp_path: Path) -> None:
-        _hermes_db(tmp_path / "hermes_home" / "state.db")
+        _hermes_db(tmp_path / "hermes_home" / "state.db", final=('{"a": 1}', "stop"))
         result = HermesAdapter().parse_result(
             0, '\n{"a": 1}\n', "\nsession_id: s1\n", tmp_path
         )
@@ -1071,7 +1080,7 @@ class TestHermesParsing:
         assert not result.ok and not result.malformed and result.answer is None
         assert "no final answer" in result.error
         empty = HermesAdapter().parse_result(0, "", "session_id: s9\n", tmp_path)
-        assert not empty.ok and "no final answer" in empty.error  # no state.db
+        assert not empty.ok and "saved no message" in empty.error  # nothing saved
 
     def test_cut_off_answer_fails(self, tmp_path: Path) -> None:
         """Exhausted truncation continuations: Hermes prints the partial
@@ -1115,6 +1124,7 @@ class TestHermesParsing:
         """-Q prints the session on stderr only, so a line of the answer
         that looks like it ("session_id: ...") is part of the answer."""
         answer = "report\nsession_id: 1ABC_entity_2\nend"
+        _hermes_db(tmp_path / "hermes_home" / "state.db", final=(answer, "stop"))
         result = HermesAdapter().parse_result(
             0, answer + "\n", "\nsession_id: s1\n", tmp_path
         )
@@ -1123,9 +1133,43 @@ class TestHermesParsing:
         # Without the stderr line there is no Hermes session, whatever stdout says.
         assert HermesAdapter().parse_result(0, answer, "", tmp_path).malformed
 
-    def test_no_state_db(self, tmp_path: Path) -> None:
-        result = HermesAdapter().parse_result(0, "answer", "session_id: s9", tmp_path)
-        assert result.ok and result.answer == "answer" and result.usage is None
+    @pytest.mark.parametrize(
+        "messages, reason",
+        [
+            (None, "saved no message"),  # no state.db at all
+            ([("user", "the prompt", None, None)], "ended on a user message"),
+            (
+                [
+                    ("user", "the prompt", None, None),
+                    ("assistant", "", "tool_calls", '[{"id": "c1"}]'),
+                    ("tool", '{"output": "x"}', None, None),
+                ],
+                "ended on a tool message",
+            ),
+            (
+                [
+                    ("user", "p", None, None),
+                    ("assistant", "calling", None, '[{"id": "c"}]'),
+                ],
+                "tool calls still pending",
+            ),
+        ],
+    )
+    def test_answer_must_be_the_saved_final_message(
+        self, tmp_path: Path, messages: list | None, reason: str
+    ) -> None:
+        """When the first response used up its thinking budget, Hermes prints
+        a diagnostic as the "answer" (partial=True, failed unset, exit 0)
+        without saving it as a message. Only a saved final assistant message
+        is an answer; anything else is a failed attempt."""
+        if messages is not None:
+            _hermes_db(tmp_path / "hermes_home" / "state.db", messages=messages)
+        diagnostic = "Thinking budget exhausted before any answer was produced."
+        result = HermesAdapter().parse_result(
+            0, diagnostic, "session_id: s1\n", tmp_path
+        )
+        assert not result.ok and not result.malformed and result.answer is None
+        assert reason in result.error
 
     def test_failure(self, tmp_path: Path) -> None:
         _hermes_db(tmp_path / "hermes_home" / "state.db", end_reason="error")

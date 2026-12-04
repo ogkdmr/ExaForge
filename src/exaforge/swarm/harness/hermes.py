@@ -27,12 +27,14 @@ What the mock showed, and why the settings are what they are:
   session's row in ``HERMES_HOME/state.db``.
 * Hermes also exits 0 when its last turn gave no answer (Ergo once
   answered with reasoning only), when the answer stayed truncated after
-  four continuation attempts, or when the iteration budget ran out (it then
-  prints a summary).  So a run only succeeds if the session's last
-  assistant message in ``state.db`` has content and did not stop at the
-  token limit, and the turn-end reason Hermes logs in ``logs/agent.log``
-  is a text response; anything else is a failed attempt, which the runner
-  retries.
+  four continuation attempts, when the iteration budget ran out (it then
+  prints a summary), and when the first response used up its thinking
+  budget (it then prints a diagnostic, which it does not save as a
+  message).  So a run only succeeds if the session's last saved message in
+  ``state.db`` is an assistant answer (no pending tool calls, content, not
+  stopped at the token limit) and the turn-end reason Hermes logs in
+  ``logs/agent.log`` is a text response; anything else is a failed
+  attempt, which the runner retries.
 * 0.19.0 has no ``--query-file``: the prompt is a command-line argument,
   so it must stay under Linux's 128 KiB per-argument limit, and other
   users on the node can read it with ``ps``.
@@ -426,17 +428,24 @@ class HermesAdapter(HarnessAdapter):
         # gave no answer, the answer stayed truncated after its continuation
         # attempts, or the iteration budget ran out.  Its own records say so.
         problems: list[str] = []
-        final = _final_message(workdir / "hermes_home" / "state.db", session_id)
+        last = _last_message(workdir / "hermes_home" / "state.db", session_id)
         reason = _turn_exit_reason(
             workdir / "hermes_home" / "logs" / "agent.log", session_id
         )
         if reason is not None:
             meta["turn_exit_reason"] = reason
-        if final is not None and final.get("finish_reason") == "length":
+        # Only a saved final assistant message is an answer: a diagnostic
+        # Hermes prints instead (partial=True, e.g. the thinking budget ran
+        # out) is never saved as one.
+        if last is None:
+            problems.append("Hermes saved no message for the session")
+        elif last.get("role") != "assistant":
+            problems.append(f"the session ended on a {last.get('role')} message")
+        elif (last.get("tool_calls") or "[]") not in ("[]", "null"):
+            problems.append("the session ended with tool calls still pending")
+        elif last.get("finish_reason") == "length":
             problems.append("the answer was cut off at the output token limit")
-        elif not text or (
-            final is not None and not (final.get("content") or "").strip()
-        ):
+        elif not text or not (last.get("content") or "").strip():
             problems.append("Hermes returned no final answer")
         if reason is not None and not (
             reason.startswith("text_response(") and "finish_reason=length" not in reason
@@ -498,9 +507,10 @@ def _session_row(db: Path, session_id: str | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
-def _final_message(db: Path, session_id: str) -> dict[str, Any] | None:
-    """The session's last assistant message (``content``, ``finish_reason``)
-    in Hermes's ``state.db``; ``None`` if there is none to read."""
+def _last_message(db: Path, session_id: str) -> dict[str, Any] | None:
+    """The session's last saved (active) message in Hermes's ``state.db``:
+    ``role``, ``content``, ``finish_reason``, ``tool_calls``; ``None`` if
+    there is none to read."""
     if not db.is_file():
         return None
     try:
@@ -508,8 +518,8 @@ def _final_message(db: Path, session_id: str) -> dict[str, Any] | None:
         try:
             con.row_factory = sqlite3.Row
             row = con.execute(
-                "SELECT content, finish_reason FROM messages WHERE session_id = ?"
-                " AND role = 'assistant' ORDER BY id DESC LIMIT 1",
+                "SELECT role, content, finish_reason, tool_calls FROM messages"
+                " WHERE session_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
                 (session_id,),
             ).fetchone()
         finally:

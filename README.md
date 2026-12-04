@@ -353,10 +353,9 @@ qsub -o local_runs/ -l select=1 -q debug -v ENV_FILE=scripts/presets/ergo.env \
 DRY_RUN=1 PBS_NODEFILE=nodes.txt bash scripts/spike_vllm_multinode.pbs   # print the plan only
 ```
 
-The Ergo preset loads the Ergo vLLM plugin from `ERGO_PLUGIN`. That directory must
-contain the plugin's `ergo` tokenizer and reasoning/tool-call parsers, which are on
-Ergo-Aurora-Deploy branch `chat-features` until it merges: until then add
-`,ERGO_PLUGIN=/home/ogokdemir/ergo-chat/plugin` to `-v`.
+The Ergo preset loads the Ergo vLLM plugin from `ERGO_PLUGIN` (default
+`/home/ogokdemir/ergo/plugin`, a checkout of Ergo-Aurora-Deploy `main`, which has the
+plugin's `ergo` tokenizer and reasoning/tool-call parsers).
 
 `scripts/vllm_probe.py smoke URL MODEL` checks tool calls, streaming and not.
 Add `--expect-reasoning` for models that always reason: `content` must be exactly

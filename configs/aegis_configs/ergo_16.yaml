@@ -31,10 +31,8 @@ models:
     numa: none                  # a 12-tile instance spans both sockets
     prewarm: []                 # the harmony pre-warm is for gpt-oss
     env:
-      # The Ergo vLLM plugin.  NOTE: its `ergo` tokenizer and reasoning/tool-call
-      # parsers are on Ergo-Aurora-Deploy branch chat-features (~/ergo-chat/plugin)
-      # until that merges into main; ~/ergo must have them, or point this at
-      # /home/ogokdemir/ergo-chat/plugin.
+      # The Ergo vLLM plugin, with its `ergo` tokenizer and reasoning/tool-call
+      # parsers (Ergo-Aurora-Deploy main, merged in cec8544).
       PYTHONPATH: /home/ogokdemir/ergo/plugin
       VLLM_WORKER_MULTIPROC_METHOD: spawn
       TORCH_COMPILE_DISABLE: "1"

@@ -200,6 +200,36 @@ class TestSmoke:
         assert "<ctrl3>Paris" in leak
 
     @pytest.mark.parametrize(
+        ("fragments", "ok"),
+        [
+            # A control marker split across name fragments.
+            pytest.param([(0, "get_weather", ""), (0, "<ct", ""),
+                          (0, "rl3>", '{"city": "Paris"}')], False, id="split-marker"),
+            # A name streamed in pieces, as some servers do.
+            pytest.param([(0, "get_", ""), (0, "weather", '{"city": '),
+                          (0, "", '"Paris"}')], True, id="name-in-pieces"),
+            # Two parallel calls, their argument fragments interleaved.
+            pytest.param([(0, "get_weather", '{"city": '),
+                          (1, "get_weather", '{"city": "Lyon"}'),
+                          (0, "", '"Paris"}')], True, id="two-calls"),
+        ],
+    )
+    def test_streamed_tool_calls_reassembled_by_index(
+        self, server: _Server, fragments: list[tuple[int, str, str]], ok: bool
+    ) -> None:
+        deltas = [{"role": "assistant"}] + [
+            {"tool_calls": [{"index": i, "function": {"name": n, "arguments": a}}]}
+            for i, n, a in fragments
+        ]
+        r = _smoke(server, {**ERGO, "stream_tool": deltas}, "--expect-reasoning")
+        assert r.returncode == (0 if ok else 1), r.stdout
+        verdict = "PASS" if ok else "FAIL"
+        assert verdict in _line(r.stdout, "streaming tool call:")
+        assert verdict in _line(r.stdout, "tool calls, no control-token text:")
+        if not ok:
+            assert "<ctrl3>" in _line(r.stdout, "tool calls, no control-token text:")
+
+    @pytest.mark.parametrize(
         ("content", "ok"),
         [("391", True), (" 391\n", True), ("391.", True), ("1391", False),
          ("3910", False), ("391..", False), ("The answer is 391", False)],

@@ -13,7 +13,9 @@ answers with the toy JSON built from the tool's output, so a correct
 answer proves the tool ran.  A ``Run: <command>`` line in the prompt
 replaces the toy's command (tests use it to look inside the agent's
 shell), ``Background: yes`` asks the tool to run it in the background
-where it can, and a ``Then: <command>`` line adds a second shell call
+where it can (``Background: required``: a shell tool without a
+background flag gets a text answer saying so instead of a call), and a
+``Then: <command>`` line adds a second shell call
 whose output becomes the answer.  ``Reasoning: yes`` adds reasoning (as
 vLLM's reasoning parsers return it) to the answer, ``Final: empty`` makes
 the final chat completion reasoning only, without an answer, and
@@ -41,6 +43,8 @@ MAX_MODEL_LEN = 65536
 
 #: Shell tools of the harnesses, by the name they declare to the model.
 SHELL_TOOLS = ("Bash", "bash", "exec_command", "shell", "shell_command", "terminal")
+#: Their run-in-the-background arguments: Hermes's, Claude Code's.
+BACKGROUND_FLAGS = ("background", "run_in_background")
 
 USAGE = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
 
@@ -101,9 +105,7 @@ def _shell_call(
             args = {"command": ["bash", "-lc", command]}
         else:
             args = {"command": command}
-        flag = next(
-            (f for f in ("background", "run_in_background") if f in props), None
-        )
+        flag = next((f for f in BACKGROUND_FLAGS if f in props), None)
         if background and flag:
             args[flag] = True
         return name, args
@@ -125,10 +127,17 @@ def _plan(
     steps = [run.group(1) if run else f"printf '%s' '{word.group(1)}' | rev"]
     steps += [then.group(1)] if then else []
     if len(tool_outputs) < len(steps):
-        background = not tool_outputs and re.search(r"^Background: yes$", text, re.M)
-        call = _shell_call(tools, steps[len(tool_outputs)], bool(background))
+        mode = re.search(r"^Background: (yes|required)$", text, re.M)
+        background = not tool_outputs and mode is not None
+        call = _shell_call(tools, steps[len(tool_outputs)], background)
         if not call:
             return None, "mock: no shell tool offered"
+        if (
+            background
+            and mode.group(1) == "required"
+            and not (set(call[1]) & set(BACKGROUND_FLAGS))
+        ):
+            return None, "mock: the shell tool has no background flag"
         renamed = re.search(r"^ToolName: (\S+)$", text, re.M)  # a model's typo
         return (renamed.group(1) if renamed else call[0], call[1]), ""
     answer = {

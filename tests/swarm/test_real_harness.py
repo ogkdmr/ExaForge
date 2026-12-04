@@ -257,6 +257,10 @@ def test_agent_commands_get_the_agent_environment(
 
 # Started in the background where the shell tool can do that, then read
 # back by a second, foreground call (OUT is the file between the two).
+#: Harnesses whose shell tool can run a command in the background
+#: (Hermes's background, Claude Code's run_in_background): the mock must
+#: use it, so a CLI that drops the flag cannot pass in the foreground.
+BACKGROUND_SHELLS = {"hermes", "claude_code"}
 BACKGROUND_PROMPT = (
     "# Background environment probe\nItem: {id}\nWord: {word}\nBackground: yes\n"
     'Run: printf \'%s|%s|%s\' "$EXAFORGE_TEST_PASSTHROUGH" "$PATH" '
@@ -282,6 +286,8 @@ def test_background_commands_get_the_agent_environment(
     monkeypatch.setenv("EXAFORGE_TEST_PASSTHROUGH", "passed-through-42")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/must/not/reach/agents")
     prompt = BACKGROUND_PROMPT.replace("OUT", str(tmp_path / "background.txt"))
+    if harness in BACKGROUND_SHELLS:
+        prompt = prompt.replace("Background: yes", "Background: required")
     bundle, items = probe_bundle(
         tmp_path,
         prompt,
@@ -313,6 +319,7 @@ def test_hermes_background_shell_is_bash(
     monkeypatch.setenv("EXAFORGE_TEST_PASSTHROUGH", "passed-through-42")
     monkeypatch.setenv("SHELL", "/bin/sh")
     prompt = BACKGROUND_PROMPT.replace("OUT", str(tmp_path / "background.txt"))
+    prompt = prompt.replace("Background: yes", "Background: required")
     bundle, items = probe_bundle(
         tmp_path,
         prompt,

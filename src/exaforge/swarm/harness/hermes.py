@@ -63,7 +63,10 @@ What the mock showed, and why the settings are what they are:
   reasoning display (a box on stdout, before the answer).  The start-up
   update check (PyPI) has no setting, so its 6-hour cache is pre-filled
   with the version :meth:`healthcheck` found (whose own ``--version`` run
-  has its PyPI request sent to a closed local port).  It still probes the
+  has its PyPI request sent to a closed local port).  That holds for the
+  PyPI install documented here: in a git checkout, ``--version`` runs
+  ``git fetch origin`` instead, which over an SSH remote ignores the proxy
+  variables (and a Nix build runs ``git ls-remote``).  It still probes the
   endpoint for its server type (``/api/tags``, ``/props``, ``/version``,
   ...) once per process.
 * Each call asks for ``max_tokens`` = 65536 for a custom provider unless

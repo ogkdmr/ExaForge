@@ -92,6 +92,12 @@ def run(
         "Agents otherwise get only PATH, locale, TZ, TERM, TMPDIR, user and proxy "
         "variables.",
     ),
+    force_resume: bool = typer.Option(
+        False,
+        "--force-resume",
+        help="Reuse --out's completed items even if it holds another job's results "
+        "(different bundle, items file, harness or model).",
+    ),
     preflight: bool = typer.Option(
         True,
         "--preflight/--no-preflight",
@@ -138,6 +144,7 @@ def run(
                 "keep_workdirs": keep_workdirs,
                 "preflight": preflight,
                 "env_passthrough": env_passthrough or [],
+                "force_resume": force_resume,
             }
         )
     except ValidationError as exc:

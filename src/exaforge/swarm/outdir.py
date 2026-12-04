@@ -1,30 +1,44 @@
 """Ownership of a run's output directory.
 
-A run holds an exclusive lock on ``<out>/.lock`` from before it repairs
-and reads ``results.jsonl``/``quarantine.jsonl`` until its last append:
-two runs sharing ``--out`` would otherwise redo each other's items or cut
-off each other's in-progress records.  The lock is an advisory ``flock``,
-released by the kernel when the process exits, so a crashed run never
-leaves a stale lock.  On a file system without ``flock`` support the run
-goes ahead with a warning.
+**Lock.**  A run holds an exclusive lock on ``<out>/.lock`` from before it
+repairs and reads ``results.jsonl``/``quarantine.jsonl`` until its last
+append: two runs sharing ``--out`` would otherwise redo each other's items
+or cut off each other's in-progress records.  The lock is an advisory
+``flock``, released by the kernel when the process exits, so a crashed run
+never leaves a stale lock.  On a file system without ``flock`` support the
+run goes ahead with a warning.
+
+**Job identity.**  ``<out>/run_manifest.json`` records which job the
+directory holds: the task bundle's hash, the items file's hash, the
+harness and the served model (and, for provenance only, the endpoints,
+which change with every allocation).  A run resumes the directory, reusing
+its completed IDs, only if those match; ``--force-resume`` overrides.
 """
 
 from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
+import json
 import logging
 import os
 import socket
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from exaforge.lustre import atomic_write
 from exaforge.swarm.private import FILE_MODE
 
 logger = logging.getLogger(__name__)
 
 LOCK_FILE = ".lock"
+MANIFEST_FILE = "run_manifest.json"
+
+#: What must match for a run to resume an output directory.
+IDENTITY_FIELDS = ("bundle_sha256", "items_sha256", "harness", "model")
 
 #: flock errors meaning "not supported here" rather than "held".
 _UNSUPPORTED = {errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL}
@@ -36,6 +50,10 @@ class OutputDirError(RuntimeError):
 
 class OutputDirBusyError(OutputDirError):
     """Another run holds the output directory's lock."""
+
+
+class ResumeMismatchError(OutputDirError):
+    """The output directory holds the results of a different job."""
 
 
 class OutputDirLock:
@@ -90,3 +108,109 @@ class OutputDirLock:
         lock (a fail-fast probe; the run itself takes the lock for real)."""
         with self:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Job identity
+# ---------------------------------------------------------------------------
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def bundle_sha256(
+    bundle_dir: Path, extra_files: Iterable[Path] = (), exclude: Iterable[Path] = ()
+) -> str:
+    """Hash of a task bundle: the relative path and content of every file
+    in it (``__pycache__``, ``*.pyc`` and ``.git`` skipped, and any
+    *exclude* directory, such as an output directory inside the bundle),
+    plus *extra_files* it uses from elsewhere (a template or schema)."""
+    root = Path(bundle_dir).resolve()
+    skipped = [Path(p).resolve() for p in exclude]
+    files = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.suffix == ".pyc":
+            continue
+        if {"__pycache__", ".git"} & set(path.relative_to(root).parts):
+            continue
+        if any(path.is_relative_to(d) for d in skipped):
+            continue
+        files.append((str(path.relative_to(root)), path))
+    files += sorted((str(Path(p).resolve()), Path(p)) for p in extra_files)
+    digest = hashlib.sha256()
+    for name, path in files:
+        digest.update(f"{name}\0{file_sha256(path)}\0".encode())
+    return digest.hexdigest()
+
+
+def check_resume(
+    out_dir: Path,
+    identity: dict[str, Any],
+    *,
+    force: bool,
+    data_files: Sequence[Path],
+) -> list[str]:
+    """Whether a run with *identity* may use *out_dir*: raise
+    :class:`ResumeMismatchError` if the directory holds another job's
+    results (or results with no manifest), unless *force*.  Returns what
+    differs."""
+    out_dir = Path(out_dir)
+    manifest = out_dir / MANIFEST_FILE
+    if manifest.is_file():
+        recorded = json.loads(manifest.read_text(encoding="utf-8"))
+        changed = [
+            f"{field}: {recorded.get(field)!r} -> {identity.get(field)!r}"
+            for field in IDENTITY_FIELDS
+            if recorded.get(field) != identity.get(field)
+        ]
+        problem = (
+            f"{out_dir} holds results of a different job ({'; '.join(changed)})"
+            if changed
+            else ""
+        )
+    else:
+        has_results = any(p.is_file() and p.stat().st_size > 0 for p in data_files)
+        changed = [f"no {MANIFEST_FILE}"] if has_results else []
+        problem = (
+            f"{out_dir} has results but no {MANIFEST_FILE} (an older run?), so "
+            "they cannot be matched to this job"
+            if has_results
+            else ""
+        )
+    if problem and not force:
+        raise ResumeMismatchError(
+            f"{problem}. Use a fresh --out, or --force-resume to reuse its "
+            "completed items anyway"
+        )
+    return changed
+
+
+def record_manifest(out_dir: Path, identity: dict[str, Any], *, forced: bool) -> None:
+    """Write *identity* as the directory's ``run_manifest.json``."""
+    record = {
+        **identity,
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "forced": forced,
+    }
+    atomic_write(Path(out_dir) / MANIFEST_FILE, json.dumps(record, indent=2) + "\n")
+
+
+def claim_output_dir(
+    out_dir: Path,
+    identity: dict[str, Any],
+    *,
+    force: bool,
+    data_files: Sequence[Path],
+) -> None:
+    """:func:`check_resume`, then record this job (call with the lock held)."""
+    changed = check_resume(out_dir, identity, force=force, data_files=data_files)
+    if changed:
+        logger.warning(
+            "--force-resume: reusing %s despite %s", out_dir, "; ".join(changed)
+        )
+    record_manifest(out_dir, identity, forced=bool(changed))

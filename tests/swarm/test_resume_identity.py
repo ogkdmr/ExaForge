@@ -1,0 +1,179 @@
+"""Resuming an output directory only for the same job (review follow-up:
+completed IDs were reused across jobs with no identity check)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from exaforge.cli import app
+from tests.swarm.helpers import read_jsonl
+
+TOY = Path(__file__).resolve().parents[2] / "examples" / "toy_echo"
+cli = CliRunner()
+
+
+@pytest.fixture()
+def job(tmp_path: Path, fake_harness: str):
+    bundle = tmp_path / "bundle"
+    shutil.copytree(TOY, bundle, ignore=shutil.ignore_patterns("__pycache__"))
+    items = tmp_path / "items.jsonl"
+    items.write_text((TOY / "items.jsonl").read_text())
+    endpoints = tmp_path / "endpoints.txt"
+    endpoints.write_text("node1.hsn.example:8000\n")
+
+    def run(*extra: str, harness: str = "openclaude", model: str = "m"):
+        return cli.invoke(
+            app,
+            [
+                "swarm",
+                "run",
+                "--bundle",
+                str(bundle),
+                "--items",
+                str(items),
+                "--endpoints",
+                str(endpoints),
+                "--harness",
+                harness,
+                "--model",
+                model,
+                "--harness-bin",
+                fake_harness,
+                "--no-preflight",
+                "--limit",
+                "2",
+                "--out",
+                str(tmp_path / "out"),
+                "--workdir-root",
+                str(tmp_path / "work"),
+                *extra,
+            ],
+        )
+
+    run.bundle, run.items, run.endpoints, run.out = (
+        bundle,
+        items,
+        endpoints,
+        tmp_path / "out",
+    )
+    return run
+
+
+def text(result) -> str:
+    return " ".join(result.output.split())
+
+
+def result_ids(out: Path) -> list[str]:
+    return [r["id"] for r in read_jsonl(out / "results.jsonl")]
+
+
+def test_same_job_resumes(job) -> None:
+    assert job().exit_code == 0
+    again = job()  # --limit 2: the next two pending items
+    assert again.exit_code == 0, again.output
+    ids = result_ids(job.out)
+    assert len(ids) == len(set(ids)) == 4  # done IDs were skipped, not redone
+    manifest = json.loads((job.out / "run_manifest.json").read_text())
+    assert manifest["harness"] == "openclaude" and manifest["model"] == ["m"]
+    assert manifest["endpoints"] == ["http://node1.hsn.example:8000"]
+
+
+@pytest.mark.parametrize("change", ["bundle", "items", "harness", "model"])
+def test_a_different_job_is_refused(job, change: str) -> None:
+    assert job().exit_code == 0
+    kwargs = {}
+    if change == "bundle":
+        with open(job.bundle / "prompt.md", "a") as fh:
+            fh.write("\nAlso say hello.\n")
+    elif change == "items":
+        with open(job.items, "a") as fh:
+            fh.write('{"id": "toy-009", "word": "extra"}\n')
+    elif change == "harness":
+        kwargs["harness"] = "claude_code"
+    else:
+        kwargs["model"] = "other-model"
+    result = job(**kwargs)
+    assert result.exit_code == 2, result.output
+    assert "different job" in text(result) and "--force-resume" in text(result)
+    assert sorted(result_ids(job.out)) == ["toy-001", "toy-002"]  # nothing mixed in
+
+    forced = job("--force-resume", **kwargs)
+    assert forced.exit_code == 0, forced.output
+    ids = result_ids(job.out)
+    assert sorted(ids[:2]) == ["toy-001", "toy-002"] and len(ids) == len(set(ids)) == 4
+
+
+def test_new_endpoints_still_resume(job) -> None:
+    assert job().exit_code == 0
+    job.endpoints.write_text("node7.hsn.example:8000\n")  # a new allocation
+    assert job().exit_code == 0
+    manifest = json.loads((job.out / "run_manifest.json").read_text())
+    assert manifest["endpoints"] == ["http://node7.hsn.example:8000"]
+
+
+def test_results_without_a_manifest_are_refused(job) -> None:
+    job.out.mkdir()
+    (job.out / "results.jsonl").write_text('{"id": "toy-001", "status": "ok"}\n')
+    result = job()
+    assert result.exit_code == 2 and "no run_manifest.json" in text(result)
+    assert job("--force-resume").exit_code == 0
+
+
+def test_bundle_hash(tmp_path: Path) -> None:
+    from exaforge.swarm.outdir import bundle_sha256
+
+    b = tmp_path / "b"
+    b.mkdir()
+    (b / "task.yaml").write_text("name: t\n")
+    (b / "prompt.md").write_text("hi")
+    first = bundle_sha256(b)
+    (b / "__pycache__").mkdir()
+    (b / "__pycache__" / "task.cpython-312.pyc").write_bytes(b"junk")
+    (b / "out").mkdir()
+    (b / "out" / "results.jsonl").write_text("{}\n")
+    assert bundle_sha256(b, exclude=[b / "out"]) == first
+    (b / "prompt.md").write_text("hello")
+    assert bundle_sha256(b, exclude=[b / "out"]) != first
+    outside = tmp_path / "template.md"
+    outside.write_text("x")
+    assert bundle_sha256(b, [outside]) != bundle_sha256(b)
+
+
+def test_out_dir_inside_the_bundle_still_resumes(
+    tmp_path: Path, fake_harness: str
+) -> None:
+    bundle = tmp_path / "bundle"
+    shutil.copytree(TOY, bundle, ignore=shutil.ignore_patterns("__pycache__"))
+    endpoints = tmp_path / "endpoints.txt"
+    endpoints.write_text("node1:8000\n")
+    args = [
+        "swarm",
+        "run",
+        "--bundle",
+        str(bundle),
+        "--items",
+        str(bundle / "items.jsonl"),
+        "--endpoints",
+        str(endpoints),
+        "--harness",
+        "openclaude",
+        "--model",
+        "m",
+        "--harness-bin",
+        fake_harness,
+        "--no-preflight",
+        "--limit",
+        "1",
+        "--out",
+        str(bundle / "out"),
+        "--workdir-root",
+        str(tmp_path / "work"),
+    ]
+    assert cli.invoke(app, args).exit_code == 0
+    again = cli.invoke(app, args)
+    assert again.exit_code == 0, again.output

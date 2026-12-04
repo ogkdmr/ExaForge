@@ -55,7 +55,7 @@ from exaforge.swarm.harness.base import (
     HarnessResult,
     check_env_passthrough,
 )
-from exaforge.swarm.outdir import OutputDirLock
+from exaforge.swarm.outdir import OutputDirLock, claim_output_dir
 from exaforge.swarm.private import private_dir, private_open, write_private
 from exaforge.swarm.scheduler import AdmissionError, Lease, Scheduler
 from exaforge.swarm.task import SwarmTask, Validation
@@ -256,6 +256,8 @@ class AgentRunner:
         run_id: str | None = None,
         on_progress: ProgressCallback | None = None,
         on_failure: FailureCallback | None = None,
+        identity: dict[str, Any] | None = None,
+        force_resume: bool = False,
     ) -> None:
         self.task = task
         self.harness = harness
@@ -276,6 +278,10 @@ class AgentRunner:
         self.work_root = (root / self.run_id).resolve()
         self.on_progress = on_progress
         self.on_failure = on_failure
+        #: The job's identity (see :mod:`exaforge.swarm.outdir`): resuming an
+        #: output directory requires it to match, unless *force_resume*.
+        self.identity = identity
+        self.force_resume = force_resume
         self.status_counts: Counter[str] = Counter()
         self.skipped: Counter[str] = Counter()
         self._attempts = 0
@@ -310,6 +316,13 @@ class AgentRunner:
         private_dir(self.work_root)
         results_path = self.out_dir / RESULTS_FILE
         quarantine_path = self.out_dir / QUARANTINE_FILE
+        if self.identity is not None:
+            claim_output_dir(
+                self.out_dir,
+                self.identity,
+                force=self.force_resume,
+                data_files=(results_path, quarantine_path),
+            )
         for path in (results_path, quarantine_path):
             repair_jsonl_tail(path)
         done = load_done_ids(results_path)

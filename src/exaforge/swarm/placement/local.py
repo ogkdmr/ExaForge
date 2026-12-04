@@ -19,12 +19,17 @@ from exaforge.monitor import Monitor
 from exaforge.swarm.endpoints import fetch_served_models, load_endpoints, probe_health
 from exaforge.swarm.harness import HarnessAdapter, get_harness
 from exaforge.swarm.job import SwarmJob
-from exaforge.swarm.outdir import OutputDirLock
+from exaforge.swarm.outdir import (
+    OutputDirLock,
+    bundle_sha256,
+    check_resume,
+    file_sha256,
+)
 from exaforge.swarm.placement.base import Placement, SwarmSetupError
 from exaforge.swarm.private import private_dir, private_open
-from exaforge.swarm.runner import AgentRunner, read_items
+from exaforge.swarm.runner import QUARANTINE_FILE, RESULTS_FILE, AgentRunner, read_items
 from exaforge.swarm.scheduler import Scheduler, SwarmEndpoint, VLLMMetricsSource
-from exaforge.swarm.task import load_bundle
+from exaforge.swarm.task import SwarmTask, load_bundle, resolve_bundle_path
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +118,7 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
         metrics_interval_s=metrics.interval_s,
         max_kv_usage=metrics.max_kv_usage,
     )
+    identity = job_identity(job, task, endpoints)
     runner = AgentRunner(
         task,
         harness,
@@ -120,14 +126,49 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
         job.out_dir,
         config=config,
         workdir_root=job.workdir_root,
+        identity=identity,
+        force_resume=job.force_resume,
     )
     unset = [name for name in runner.env_passthrough if name not in os.environ]
     if unset:
         logger.warning("env_passthrough variable(s) not set, so not passed: %s", unset)
     private_dir(Path(job.out_dir))
     OutputDirLock(Path(job.out_dir)).check_free()  # fail before writing anything
+    out = Path(job.out_dir)
+    check_resume(
+        out,
+        identity,
+        force=job.force_resume,
+        data_files=(out / RESULTS_FILE, out / QUARANTINE_FILE),
+    )
     job.write_yaml(Path(job.out_dir) / f"job-{runner.run_id}.yaml")
     return runner
+
+
+def job_identity(
+    job: SwarmJob, task: SwarmTask, endpoints: list[SwarmEndpoint]
+) -> dict[str, Any]:
+    """What makes a job the same job: resuming an output directory requires
+    the bundle, items file, harness and model to match.  The endpoints are
+    recorded for provenance only (they change with every allocation)."""
+    bundle = task.bundle_dir
+    used = [resolve_bundle_path(bundle, task.manifest.prompt.template)]
+    if task.manifest.output.schema_file is not None:
+        used.append(resolve_bundle_path(bundle, task.manifest.output.schema_file))
+    outside = [p for p in used if not p.resolve().is_relative_to(bundle)]
+    exclude = [Path(job.out_dir)] + (
+        [Path(job.workdir_root)] if job.workdir_root else []
+    )
+    return {
+        "task": task.name,
+        "bundle": str(bundle),
+        "bundle_sha256": bundle_sha256(bundle, outside, exclude),
+        "items": str(Path(job.items).resolve()),
+        "items_sha256": file_sha256(Path(job.items)),
+        "harness": job.harness,
+        "model": sorted({ep.model for ep in endpoints}),
+        "endpoints": sorted(ep.url for ep in endpoints),
+    }
 
 
 def fill_max_context(endpoints: list[SwarmEndpoint]) -> None:

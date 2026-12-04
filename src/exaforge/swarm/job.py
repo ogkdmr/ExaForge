@@ -45,6 +45,9 @@ class SwarmJob(BaseModel):
     preflight: bool = True
     #: Extra variables for every agent, on top of the bundle's list.
     env_passthrough: list[str] = Field(default_factory=list)
+    #: Reuse the output directory's completed items even if it holds another
+    #: job's results.
+    force_resume: bool = False
 
     @field_validator("env_passthrough")
     @classmethod

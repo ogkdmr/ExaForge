@@ -236,3 +236,19 @@ Worktree `~/wt/exaforge-ergo`, branch `ergo-backend` off main `1a2dd19`, draft P
   - **Context limits.** `capacity.max_context_tokens` is optional: preflight reads `GET /v1/models` (vLLM's `ModelCard.max_model_len`), fills it in, and stops if the endpoint does not serve the requested model. In vLLM 0.26.1.dev0 the renderer rejects prompt + `max_tokens` > `max_model_len` (`max_input_tokens = max_model_len - max_tokens`), and the Anthropic route passes `max_tokens` as `max_completion_tokens`. So `harness_options.claude_code.max_output_tokens` now sets `CLAUDE_CODE_MAX_OUTPUT_TOKENS`: checked with the real CLI, requests go from 32000 to the set value. Startup refuses a per-call `max_tokens` that leaves no room for a prompt and warns when the room is below `expected_context_tokens`. This closes the 32000-`max_tokens` risk above.
   - Kept as decided and now stated plainly in the docs: token budgets are checked when the harness exits (only the wall clock stops an agent mid-run), and re-runs retry quarantined items.
   - Tests: 375 pass, 2 opt-in skipped (202 existing + 173 swarm).
+
+### 2026-12-04: Ergo backend and Phase 1 validated on a node; merged (PRs #23, #24)
+- **Review:** three GitHub Copilot review rounds on #23 and #24. 11 findings, all valid, all fixed with regression tests (7 in round 1, 3 in round 2, 0 in round 3). Details are in the PR threads.
+- **Node validation** of the combined branches (`ergo-integration` = main + #24 + #23), using `scripts/spike_vllm_multinode.pbs` on 1 debug node with `ENV_FILE=scripts/presets/ergo.env SWARM_TOY=1`:
+  - **Job 9158967:** Ergo healthy in 532 s; `smoke --expect-reasoning` PASS; headless OpenClaude from another node PASS; 178 tok/s at 32 concurrent.
+    - **False pass:** the toy-swarm step reported `exit=0 ok=0` for both harnesses, because `python -m exaforge.cli` did nothing (no `__main__` guard).
+    - **Fixed:** c0b6135 adds `exaforge/__main__.py` and a guard, with a subprocess test. The spike step now FAILs unless every item succeeds.
+  - **Job 9159014: everything passes.** Healthy in 456 s, smoke PASS, OpenClaude remote PASS, 176 tok/s at 32 concurrent.
+    - **Toy swarm through `exaforge swarm run` (k=4):** **openclaude 8/8 ok** (p50 20 s, p95 54 s, wall 71 s); **claude_code 8/8 ok** (p50 23 s, p95 41 s, wall 55 s). Nothing quarantined.
+- **Merged:** main fast-forwarded to the validated integration branch, which carries the two spike commits for the toy-swarm step (e7c074a, 83412a1).
+- **Aegis:** the Ergo configs need Aegis branch `ergo-support` (Aegis PR #7). Its 1-node Ergo launch passed (job 9158909: broadcast staging 822.6 s; healthy in 140.6 s from tmpfs). The gpt-oss module-mode regression is still pending, and the `aegis` pin in pyproject stays at 21d6f73 until PR #7 merges.
+- **Next:**
+  - Codex adapter verification once the CLI is installed (#20);
+  - Pi and Hermes adapters (#8, #9);
+  - a separate-placement run on several nodes (Phase 2);
+  - KV-aware admission against a live Ergo endpoint (#22) at realistic agent context lengths.

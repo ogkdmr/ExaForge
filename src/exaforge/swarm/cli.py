@@ -115,6 +115,7 @@ def run(
     from pydantic import ValidationError
 
     from exaforge.swarm.job import SwarmJob
+    from exaforge.swarm.outdir import OutputDirError
     from exaforge.swarm.placement import SwarmSetupError, get_placement
 
     try:
@@ -145,7 +146,7 @@ def run(
 
     try:
         summary = get_placement(job.placement).run(job)
-    except (SwarmSetupError, NotImplementedError) as exc:
+    except (SwarmSetupError, OutputDirError, NotImplementedError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(2) from None
     except (KeyboardInterrupt, asyncio.CancelledError):

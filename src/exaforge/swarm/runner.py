@@ -55,6 +55,7 @@ from exaforge.swarm.harness.base import (
     HarnessResult,
     check_env_passthrough,
 )
+from exaforge.swarm.outdir import OutputDirLock
 from exaforge.swarm.private import private_dir, private_open, write_private
 from exaforge.swarm.scheduler import AdmissionError, Lease, Scheduler
 from exaforge.swarm.task import SwarmTask, Validation
@@ -292,8 +293,18 @@ class AgentRunner:
     # -- main loop --------------------------------------------------------
 
     async def run(self, items: Iterable[dict[str, Any] | BadLine]) -> dict[str, Any]:
-        """Process *items*; return (and write) the run summary."""
+        """Process *items*; return (and write) the run summary.
+
+        Raises :class:`~exaforge.swarm.outdir.OutputDirBusyError` if another
+        run holds the output directory.
+        """
         private_dir(self.out_dir)
+        # Held from the repair and the read of the done IDs to the last
+        # append, so two runs never share an output directory.
+        with OutputDirLock(self.out_dir):
+            return await self._run(items)
+
+    async def _run(self, items: Iterable[dict[str, Any] | BadLine]) -> dict[str, Any]:
         if self._shared_root is not None:
             private_dir(self._shared_root)
         private_dir(self.work_root)

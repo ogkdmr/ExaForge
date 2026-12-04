@@ -648,3 +648,33 @@ def test_cli_output_files_are_private(
     assert "monitor.jsonl" in names and any(n.startswith("job-") for n in names)
     for path in out.iterdir():
         assert stat.S_IMODE(path.stat().st_mode) == 0o600, path.name
+
+
+def test_busy_out_dir_is_refused_before_anything_is_written(
+    tmp_path: Path, endpoints_txt: Path, fake_harness: str
+) -> None:
+    import fcntl
+    import os
+
+    out = tmp_path / "out"
+    out.mkdir()
+    fd = os.open(out / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        result = swarm_run(
+            tmp_path,
+            "--endpoints",
+            str(endpoints_txt),
+            "--harness",
+            "openclaude",
+            "--harness-bin",
+            fake_harness,
+            "--model",
+            "m",
+            "--no-preflight",
+        )
+    finally:
+        os.close(fd)
+    assert result.exit_code == 2
+    assert "in use by another run" in " ".join(result.output.split())
+    assert sorted(p.name for p in out.iterdir()) == [".lock"]

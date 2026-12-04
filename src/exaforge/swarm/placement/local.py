@@ -19,6 +19,7 @@ from exaforge.monitor import Monitor
 from exaforge.swarm.endpoints import fetch_served_models, load_endpoints, probe_health
 from exaforge.swarm.harness import HarnessAdapter, get_harness
 from exaforge.swarm.job import SwarmJob
+from exaforge.swarm.outdir import OutputDirLock
 from exaforge.swarm.placement.base import Placement, SwarmSetupError
 from exaforge.swarm.private import private_dir, private_open
 from exaforge.swarm.runner import AgentRunner, read_items
@@ -124,6 +125,7 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
     if unset:
         logger.warning("env_passthrough variable(s) not set, so not passed: %s", unset)
     private_dir(Path(job.out_dir))
+    OutputDirLock(Path(job.out_dir)).check_free()  # fail before writing anything
     job.write_yaml(Path(job.out_dir) / f"job-{runner.run_id}.yaml")
     return runner
 

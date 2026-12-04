@@ -110,11 +110,16 @@ if [ "${SWARM_TOY:-0}" = 1 ]; then
   SWARM_PY=${SWARM_PY:-$HOME/.conda/envs/exaforge-env/bin/python}
   for h in ${SWARM_HARNESSES:-openclaude claude_code}; do
     log "toy swarm: harness=$h"
-    PYTHONPATH="$REPO/src" timeout 900 "$SWARM_PY" -m exaforge.cli swarm run \
+    PYTHONPATH="$REPO/src" timeout 900 "$SWARM_PY" -m exaforge swarm run \
       --bundle "$REPO/examples/toy_echo" --items "$REPO/examples/toy_echo/items.jsonl" \
       --endpoints "$OUT/endpoints.txt" --model "$SERVED_MODEL_NAME" --harness "$h" -k 4 \
       --out "$OUT/swarm_$h" >"$OUT/swarm_$h.log" 2>&1
-    log "toy swarm $h exit=$? ok=$(wc -l <"$OUT/swarm_$h/results.jsonl" 2>/dev/null || echo 0) quarantined=$(wc -l <"$OUT/swarm_$h/quarantine.jsonl" 2>/dev/null || echo 0)"
+    rc=$?
+    ok=$(cat "$OUT/swarm_$h/results.jsonl" 2>/dev/null | wc -l)
+    bad=$(cat "$OUT/swarm_$h/quarantine.jsonl" 2>/dev/null | wc -l)
+    items=$(wc -l <"$REPO/examples/toy_echo/items.jsonl")
+    verdict=PASS; [ "$rc" -ne 0 ] || [ "$ok" -lt "$items" ] && verdict=FAIL   # 0 results is a failure
+    log "toy swarm $h $verdict exit=$rc ok=$ok/$items quarantined=$bad"
   done
 fi
 

@@ -715,3 +715,176 @@ async def test_relative_workdir_root_is_resolved(
     for flag in ("--output-last-message", "--output-schema"):
         if flag in seen["argv"]:
             assert os.path.isabs(seen["argv"][seen["argv"].index(flag) + 1])
+
+
+def test_item_keys_of_colliding_ids_differ() -> None:
+    """Review follow-up: these IDs share their 48-character prefix and the
+    first 32 bits of their SHA-1, so the old key gave them one workdir and
+    one process marker."""
+    import hashlib
+
+    a, b = "x" * 48 + "7376", "x" * 48 + "74403"
+    assert item_key(a) != item_key(b)
+    assert item_key(a).endswith(hashlib.sha256(a.encode()).hexdigest())
+
+
+async def test_colliding_ids_get_separate_workdirs(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    a, b = "x" * 48 + "7376", "x" * 48 + "74403"
+    runner = make_runner(
+        tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), keep_workdirs=True
+    )
+    await runner.run(
+        [echo_item(a, mode="sleep", sleep=0.3), echo_item(b, mode="sleep", sleep=0.3)]
+    )
+    results, quarantine = outputs(runner)
+    assert quarantine == [] and len(results) == 2
+    workdirs = {r["attempt_log"][0]["workdir"] for r in results}
+    assert len(workdirs) == 2
+
+
+async def test_output_reads_are_capped(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review follow-up: the runner read a chatty agent's whole stdout into
+    memory before cutting the quarantine copy."""
+    import tracemalloc
+
+    import exaforge.swarm.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "_READ_LIMIT", 64 << 10, raising=False)
+    monkeypatch.setattr(runner_mod, "_MAX_STDOUT", 16 << 10)
+    noise = 8 << 20
+    runner = make_runner(
+        tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), max_retries=0
+    )
+    tracemalloc.start()
+    try:
+        await runner.run(
+            [
+                echo_item("ok-noisy", noise=noise),
+                echo_item("bad-noisy", mode="malformed", noise=noise),
+            ]
+        )
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    results, (quarantined,) = outputs(runner)
+    assert [r["id"] for r in results] == ["ok-noisy"]  # the result is in the tail
+    assert quarantined["id"] == "bad-noisy" and quarantined["stdout_truncated"]
+    kept = quarantined["stdout"]
+    assert len(kept) <= 16 << 10
+    assert kept.rstrip().endswith("this is {not json")  # the tail, not the head
+    assert peak < noise // 4  # the runner never held the 8 MiB outputs
+
+
+def _mode(path: Path) -> int:
+    import stat
+
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o000, 0o077])
+async def test_scratch_and_output_are_private(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str, umask: int
+) -> None:
+    """Review follow-up: under umask 022, other users of the node could read
+    prompts, outputs and agent homes."""
+    import os
+
+    out = tmp_path / "out"
+    out.mkdir(mode=0o755)  # pre-existing and too open
+    (out / "results.jsonl").write_text("")
+    os.chmod(out / "results.jsonl", 0o644)
+    (out / "quarantine.jsonl").write_text('{"id": "t", "sta')  # torn tail
+    old = os.umask(umask)
+    try:
+        runner = make_runner(
+            tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), keep_workdirs=True
+        )
+        await runner.run([echo_item("p1"), echo_item("p2", mode="invalid")])
+    finally:
+        os.umask(old)
+    assert _mode(out) == 0o700
+    for name in ("results.jsonl", "quarantine.jsonl", "summary.json"):
+        assert _mode(out / name) == 0o600, name
+    (sidecar,) = out.glob("quarantine.jsonl.torn.*")
+    assert _mode(sidecar) == 0o600
+    (record,) = outputs(runner)[0]
+    workdir = Path(record["attempt_log"][0]["workdir"])
+    for d in (
+        runner.work_root.parent,
+        runner.work_root,
+        workdir.parent,
+        workdir,
+        workdir / "home",
+    ):
+        assert _mode(d) == 0o700, d
+    for name in ("prompt.txt", "stdout.txt", "stderr.txt"):
+        assert _mode(workdir / name) == 0o600, name
+
+
+@pytest.mark.parametrize(
+    "early, status",
+    [("FAKE_EARLY_USAGE=10000", "budget_exceeded"), ("FAKE_EARLY_FAILURE=1", "failed")],
+    ids=["usage", "failure"],
+)
+async def test_codex_events_before_a_long_output_still_count(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+    early: str,
+    status: str,
+) -> None:
+    """Review follow-up: the runner keeps only the tail of stdout, and the
+    Codex usage and failure events before it were dropped with the rest."""
+    import exaforge.swarm.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "_READ_LIMIT", 64 << 10)
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        CodexAdapter(fake_harness),
+        max_tokens=5000,
+        max_retries=0,
+    )
+    await runner.run([echo_item("c1", noise=256 << 10, extra=early)])
+    results, quarantine = outputs(runner)
+    assert results == [], "the early event was ignored"
+    assert quarantine[0]["status"] == status
+
+
+async def test_a_symlinked_default_scratch_root_is_refused(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review follow-up: a link planted at the predictable default scratch
+    root was followed, and its target chmodded to 0700."""
+    import getpass
+    import os
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    target = tmp_path / "somewhere-of-mine"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    (tmp_path / f"exaforge-swarm-{getpass.getuser()}").symlink_to(
+        target, target_is_directory=True
+    )
+    runner = AgentRunner(
+        load_bundle(echo_bundle),
+        OpenClaudeAdapter(fake_harness),
+        Scheduler([SwarmEndpoint(ENDPOINT, "toy-model")]),
+        tmp_path / "out",
+        config=RunnerConfig(timeout_s=30, max_retries=0),
+    )  # default scratch root
+    with pytest.raises(PermissionError, match="symbolic link"):
+        await runner.run([echo_item("a")])
+    assert _mode(target) == 0o755 and list(target.iterdir()) == []

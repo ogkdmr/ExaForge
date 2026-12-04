@@ -92,6 +92,13 @@ def run(
         "Agents otherwise get only PATH, locale, TZ, TERM, TMPDIR, user and proxy "
         "variables.",
     ),
+    force_resume: bool = typer.Option(
+        False,
+        "--force-resume",
+        help="Reuse --out's completed items even if it holds another job's results "
+        "(see run_manifest.json: bundle, items, harness executable, model, timeout, "
+        "token budget, passthrough values).",
+    ),
     preflight: bool = typer.Option(
         True,
         "--preflight/--no-preflight",
@@ -115,6 +122,7 @@ def run(
     from pydantic import ValidationError
 
     from exaforge.swarm.job import SwarmJob
+    from exaforge.swarm.outdir import OutputDirError
     from exaforge.swarm.placement import SwarmSetupError, get_placement
 
     try:
@@ -137,6 +145,7 @@ def run(
                 "keep_workdirs": keep_workdirs,
                 "preflight": preflight,
                 "env_passthrough": env_passthrough or [],
+                "force_resume": force_resume,
             }
         )
     except ValidationError as exc:
@@ -145,7 +154,12 @@ def run(
 
     try:
         summary = get_placement(job.placement).run(job)
-    except (SwarmSetupError, NotImplementedError) as exc:
+    except (
+        SwarmSetupError,
+        OutputDirError,
+        PermissionError,
+        NotImplementedError,
+    ) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(2) from None
     except (KeyboardInterrupt, asyncio.CancelledError):

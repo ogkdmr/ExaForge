@@ -678,3 +678,104 @@ def test_claude_code_max_tokens_beyond_the_context_stops_the_run(
     workdir = Path(record["attempt_log"][0]["workdir"])
     env = json.loads((workdir / "fake_invocation.json").read_text())["env"]
     assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "4096"
+
+
+def test_harness_found_through_a_relative_path_entry(
+    tmp_path: Path,
+    endpoints_txt: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review follow-up: the preflight found a bare name through a relative
+    PATH entry, but attempts searched PATH again from inside their workdir."""
+    import os
+    import shutil
+
+    launch = tmp_path / "launch"
+    (launch / "bin").mkdir(parents=True)
+    shutil.copy(fake_harness, launch / "bin" / "fake-oc")
+    monkeypatch.chdir(launch)
+    monkeypatch.setenv("PATH", f"bin{os.pathsep}{os.environ['PATH']}")
+    result = swarm_run(
+        tmp_path,
+        "--endpoints",
+        str(endpoints_txt),
+        "--harness",
+        "openclaude",
+        "--harness-bin",
+        "fake-oc",
+        "--model",
+        "m",
+        "--no-preflight",
+        "--limit",
+        "1",
+        "--max-retries",
+        "0",
+        "--keep-workdirs",
+    )
+    assert result.exit_code == 0, result.output
+    (record,) = read_jsonl(tmp_path / "out" / "results.jsonl")
+    assert record["status"] == "ok"  # it used to fail: "could not start 'fake-oc'"
+
+
+def test_cli_output_files_are_private(
+    tmp_path: Path, endpoints_txt: Path, fake_harness: str
+) -> None:
+    import os
+    import stat
+
+    old = os.umask(0o022)
+    try:
+        result = swarm_run(
+            tmp_path,
+            "--endpoints",
+            str(endpoints_txt),
+            "--harness",
+            "openclaude",
+            "--harness-bin",
+            fake_harness,
+            "--model",
+            "m",
+            "--no-preflight",
+            "--limit",
+            "1",
+        )
+    finally:
+        os.umask(old)
+    assert result.exit_code == 0, result.output
+    out = tmp_path / "out"
+    assert stat.S_IMODE(out.stat().st_mode) == 0o700
+    names = sorted(p.name for p in out.iterdir())
+    assert "monitor.jsonl" in names and any(n.startswith("job-") for n in names)
+    for path in out.iterdir():
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600, path.name
+
+
+def test_busy_out_dir_is_refused_before_anything_is_written(
+    tmp_path: Path, endpoints_txt: Path, fake_harness: str
+) -> None:
+    import fcntl
+    import os
+
+    out = tmp_path / "out"
+    out.mkdir()
+    fd = os.open(out / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        result = swarm_run(
+            tmp_path,
+            "--endpoints",
+            str(endpoints_txt),
+            "--harness",
+            "openclaude",
+            "--harness-bin",
+            fake_harness,
+            "--model",
+            "m",
+            "--no-preflight",
+        )
+    finally:
+        os.close(fd)
+    assert result.exit_code == 2
+    assert "in use by another run" in " ".join(result.output.split())
+    assert sorted(p.name for p in out.iterdir()) == [".lock"]

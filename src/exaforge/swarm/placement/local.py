@@ -19,10 +19,26 @@ from exaforge.monitor import Monitor
 from exaforge.swarm.endpoints import fetch_served_models, load_endpoints, probe_health
 from exaforge.swarm.harness import HarnessAdapter, get_harness
 from exaforge.swarm.job import SwarmJob
+from exaforge.swarm.outdir import (
+    OutputDirLock,
+    bundle_sha256,
+    check_resume,
+    file_sha256,
+    fingerprint,
+    output_dir_key,
+)
 from exaforge.swarm.placement.base import Placement, SwarmSetupError
-from exaforge.swarm.runner import AgentRunner, read_items
+from exaforge.swarm.private import private_dir, private_open
+from exaforge.swarm.runner import (
+    QUARANTINE_FILE,
+    RESULTS_FILE,
+    AgentRunner,
+    RunnerConfig,
+    default_scratch_root,
+    read_items,
+)
 from exaforge.swarm.scheduler import Scheduler, SwarmEndpoint, VLLMMetricsSource
-from exaforge.swarm.task import load_bundle
+from exaforge.swarm.task import SwarmTask, load_bundle, resolve_bundle_path
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +50,7 @@ class LocalPlacement(Placement):
 
     def run(self, job: SwarmJob) -> dict[str, Any]:
         runner = prepare_runner(job)
+        private_open(Path(job.out_dir) / "monitor.jsonl", "a").close()  # 0600
         monitor = Monitor(
             MonitorConfig(
                 enable_rich=False, log_file=Path(job.out_dir) / "monitor.jsonl"
@@ -55,6 +72,7 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
         task = load_bundle(job.bundle)
     except (OSError, ValueError, TypeError, ImportError, ValidationError) as exc:
         raise SwarmSetupError(f"Cannot load task bundle {job.bundle}: {exc}") from None
+    check_layout(job, task.bundle_dir)
 
     options = task.manifest.harness_options.get(job.harness, {})
     try:
@@ -64,6 +82,11 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
     report = harness.healthcheck()
     if not report.ok:
         raise SwarmSetupError(report.message)
+    # Run exactly the executable the check found, by absolute path: agents
+    # start inside their workdirs, where a relative PATH entry resolves
+    # differently or not at all.
+    if report.binary:
+        harness.binary = os.path.abspath(report.binary)
     logger.info("harness: %s", report.message)
     try:
         tool_warnings = harness.check_tools(task.manifest.agent.tools)
@@ -109,6 +132,21 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
         metrics_interval_s=metrics.interval_s,
         max_kv_usage=metrics.max_kv_usage,
     )
+    out = Path(job.out_dir)
+    private_dir(out)
+    OutputDirLock(out).check_free()  # fail before writing anything
+    try:
+        identity = job_identity(
+            job,
+            task,
+            endpoints,
+            harness=harness,
+            harness_version=report.version,
+            config=config,
+            key=output_dir_key(out),
+        )
+    except (OSError, ValueError) as exc:
+        raise SwarmSetupError(f"Cannot fingerprint the job: {exc}") from None
     runner = AgentRunner(
         task,
         harness,
@@ -116,13 +154,84 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
         job.out_dir,
         config=config,
         workdir_root=job.workdir_root,
+        identity=identity,
+        force_resume=job.force_resume,
     )
     unset = [name for name in runner.env_passthrough if name not in os.environ]
     if unset:
         logger.warning("env_passthrough variable(s) not set, so not passed: %s", unset)
-    Path(job.out_dir).mkdir(parents=True, exist_ok=True)
+    check_resume(
+        out,
+        identity,
+        force=job.force_resume,
+        data_files=(out / RESULTS_FILE, out / QUARANTINE_FILE),
+    )
     job.write_yaml(Path(job.out_dir) / f"job-{runner.run_id}.yaml")
     return runner
+
+
+def check_layout(job: SwarmJob, bundle_dir: Path) -> None:
+    """``--out`` and ``--workdir-root`` must lie outside the bundle, with no
+    overlap either way: everything in a bundle is part of its hash, so run
+    output or scratch inside it would change the hash, and leaving them out
+    could hide task files kept there."""
+    bundle = Path(bundle_dir).resolve()
+    scratch = (
+        ("--workdir-root", job.workdir_root)
+        if job.workdir_root is not None
+        else ("the default scratch root ($TMPDIR)", default_scratch_root())
+    )
+    for flag, value in (("--out", job.out_dir), scratch):
+        path = Path(value).resolve()
+        if path.is_relative_to(bundle) or bundle.is_relative_to(path):
+            raise SwarmSetupError(
+                f"{flag} must lie outside the bundle directory ({value} overlaps "
+                f"bundle {bundle})"
+            )
+
+
+def job_identity(
+    job: SwarmJob,
+    task: SwarmTask,
+    endpoints: list[SwarmEndpoint],
+    *,
+    harness: HarnessAdapter,
+    harness_version: str | None,
+    config: RunnerConfig,
+    key: bytes,
+) -> dict[str, Any]:
+    """What makes a job the same job (see
+    :data:`~exaforge.swarm.outdir.IDENTITY_FIELDS`): resuming an output
+    directory requires these to match.  The endpoints are recorded for
+    provenance only (they change with every allocation)."""
+    bundle = task.bundle_dir
+    used = [resolve_bundle_path(bundle, task.manifest.prompt.template)]
+    if task.manifest.output.schema_file is not None:
+        used.append(resolve_bundle_path(bundle, task.manifest.output.schema_file))
+    outside = [p for p in used if not p.resolve().is_relative_to(bundle)]
+    return {
+        "task": task.name,
+        "bundle": str(bundle),
+        "bundle_sha256": bundle_sha256(bundle, outside),
+        "items": str(Path(job.items).resolve()),
+        "items_sha256": file_sha256(Path(job.items)),
+        "harness": job.harness,
+        "harness_binary": harness.binary,
+        "harness_version": harness_version,
+        "model": sorted({ep.model for ep in endpoints}),
+        "timeout_s": config.timeout_s,
+        "max_tokens": config.max_tokens,
+        # Each passed-through variable by a keyed fingerprint of its value
+        # (None when unset): a changed value is another job, and the value
+        # itself is never written down.
+        "env_passthrough": {
+            name: fingerprint(key, os.environ.get(name))
+            for name in sorted(
+                set(task.manifest.agent.env_passthrough) | set(config.env_passthrough)
+            )
+        },
+        "endpoints": sorted(ep.url for ep in endpoints),
+    }
 
 
 def fill_max_context(endpoints: list[SwarmEndpoint]) -> None:

@@ -572,6 +572,25 @@ class TestCodexSandboxProbe:
         args = (tmp_path / "probe_args.txt").read_text().split()
         assert args[:3] == ["sandbox", "-c", 'sandbox_mode="read-only"']
 
+    @pytest.mark.parametrize("network", [True, False])
+    def test_probe_uses_the_configured_network_policy(
+        self, tmp_path: Path, network: bool
+    ) -> None:
+        """The probe must test the sandbox agents get: with network on,
+        Codex needs no network namespace, so a host may allow one policy and
+        not the other."""
+        binary = _executable(tmp_path / "codex", self.BROKEN)
+        CodexAdapter(binary, network_access=network).healthcheck()  # workspace-write
+        args = (tmp_path / "probe_args.txt").read_text().split()
+        value = "true" if network else "false"
+        assert args[:5] == [
+            "sandbox",
+            "-c",
+            'sandbox_mode="workspace-write"',
+            "-c",
+            f"sandbox_workspace_write.network_access={value}",
+        ]
+
     def test_unsandboxed_mode_is_not_probed(self, tmp_path: Path) -> None:
         binary = _executable(tmp_path / "codex", self.BROKEN)
         assert CodexAdapter(binary, sandbox="danger-full-access").healthcheck().ok

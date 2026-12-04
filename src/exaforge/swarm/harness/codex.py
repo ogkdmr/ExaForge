@@ -301,8 +301,13 @@ class CodexAdapter(HarnessAdapter):
         )
 
     def sandbox_problem(self, binary: str, timeout: float = 30.0) -> str | None:
-        """Run ``echo`` through ``codex sandbox`` in this adapter's mode;
-        ``None`` if it printed the marker, otherwise what went wrong."""
+        """Run ``echo`` through ``codex sandbox`` with the sandbox agents get
+        (mode and, for ``workspace-write``, network policy); ``None`` if it
+        printed the marker, otherwise what went wrong."""
+        policy = ["-c", f"sandbox_mode={_toml_str(self.sandbox)}"]
+        if self.sandbox == "workspace-write":
+            network = "true" if self.network_access else "false"
+            policy += ["-c", f"sandbox_workspace_write.network_access={network}"]
         with tempfile.TemporaryDirectory(prefix="exaforge-codex-probe-") as tmp:
             home = Path(tmp) / "home"
             home.mkdir()
@@ -311,8 +316,7 @@ class CodexAdapter(HarnessAdapter):
                     [
                         binary,
                         "sandbox",
-                        "-c",
-                        f"sandbox_mode={_toml_str(self.sandbox)}",
+                        *policy,
                         "--",
                         "/bin/sh",
                         "-c",

@@ -16,10 +16,13 @@ with the installed CLI; that the shell tool really ran (the toy check
 rejects a wrong reversal); that the model was offered only the expected
 tools and per-call ``max_tokens``; that the endpoint is reached through
 ``no_proxy`` while every other request the CLI makes goes to a proxy that
-refuses and records it (there must be none); that inherited tokens never
-reach the endpoint; and that the agent's shell commands get the agent's
-environment (a passed-through variable, the same ``PATH``, no library
-paths from a login profile).  It does not check the real model or vLLM.
+refuses and records it (there must be none), and, under ``strace``, that
+the CLI and everything it starts open no connection but to loopback (the
+endpoint and that proxy), so a CLI that ignores the proxy variables is
+caught too; that inherited tokens never reach the endpoint; and that the
+agent's shell commands get the agent's environment (a passed-through
+variable, the same ``PATH``, no library paths from a login profile).  It
+does not check the real model or vLLM.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -446,3 +450,55 @@ def test_no_instruction_files_reach_the_model(
     assert len(read_jsonl(tmp_path / "out" / "results.jsonl")) == 1
     leaked = [r["path"] for r in requests if SENTINEL in json.dumps(r["body"])]
     assert leaked == [], f"instruction files reached the model in {leaked}"
+
+
+# strace's rendering of connect() to an IPv4 or IPv6 address: (port, address)
+_CONNECT = (
+    re.compile(r'AF_INET, sin_port=htons\((\d+)\), sin_addr=inet_addr\("([^"]+)"\)'),
+    re.compile(r'AF_INET6, sin6_port=htons\((\d+)\),.*?inet_pton\(AF_INET6, "([^"]+)"'),
+)
+LOOPBACK = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+
+
+@pytest.mark.skipif(shutil.which("strace") is None, reason="needs strace")
+@pytest.mark.parametrize("harness", sorted(HARNESSES))
+def test_no_connection_but_loopback(
+    tmp_path: Path, hostile_env: DenyProxy, harness: str
+) -> None:
+    """The refusing proxy only sees traffic that honours the proxy
+    variables. Under strace, every IPv4/IPv6 connect() of the CLI and all
+    its children (version check, sandbox probe, agents) must go to loopback,
+    i.e. to the endpoint or that proxy."""
+    binary = find_binary(harness)
+    if binary is None:
+        pytest.skip(f"{harness} is not installed")
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    traced = tmp_path / f"traced-{harness}"
+    traced.write_text(
+        "#!/bin/sh\n"
+        f'exec strace -f -qq -e trace=connect -o "{traces}/connect.$$" '
+        f'"{binary}" "$@"\n'
+    )
+    traced.chmod(0o755)
+    bundle = tmp_path / "toy"
+    shutil.copytree(TOY, bundle)
+    manifest = yaml.safe_load((bundle / "task.yaml").read_text())
+    manifest["harness_options"] = harness_options(harness, binary)
+    (bundle / "task.yaml").write_text(yaml.safe_dump(manifest))
+    with MockEndpoint() as mock:
+        result = swarm_run(
+            tmp_path, bundle, TOY / "items.jsonl", harness, str(traced), mock.port
+        )
+    assert result.exit_code == 0, result.output
+    assert len(read_jsonl(tmp_path / "out" / "results.jsonl")) == 4
+    calls = [
+        (address, int(port))
+        for log in traces.iterdir()
+        for pattern in _CONNECT
+        for port, address in pattern.findall(log.read_text(errors="replace"))
+    ]
+    assert (("127.0.0.1", mock.port)) in calls  # strace did see the agents
+    elsewhere = sorted({f"{a}:{p}" for a, p in calls if a not in LOOPBACK})
+    assert elsewhere == [], f"{harness} connected to {elsewhere}"
+    assert hostile_env.requests == []

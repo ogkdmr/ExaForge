@@ -17,6 +17,7 @@ from exaforge.swarm.harness import (
     CodexAdapter,
     EndpointRef,
     OpenClaudeAdapter,
+    PiAdapter,
     get_harness,
 )
 from exaforge.swarm.harness.base import (
@@ -575,6 +576,156 @@ class TestCodexSandboxProbe:
         assert CodexAdapter(silent).sandbox_problem(silent) == "exit 0, no output"
 
 
+class TestPi:
+    def test_command(self, tmp_path: Path) -> None:
+        cmd = PiAdapter().build_command(TASK, EP, tmp_path)
+        argv = cmd.argv
+        assert argv[:4] == ["pi", "--mode", "json", "--no-session"]
+        assert argv[argv.index("--agent-dir") + 1] == str(tmp_path / "pi_agent")
+        assert argv[argv.index("--provider") + 1] == "exaforge"
+        assert argv[argv.index("--model") + 1] == "ergo"
+        for flag in (
+            "--offline",
+            "--no-approve",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--no-context-files",
+            "--no-mcp",
+        ):
+            assert flag in argv
+        # Claude-style names are mapped to Pi's (an unknown name gives no tool).
+        assert argv[argv.index("--tools") + 1] == "bash,read"
+        assert TASK.prompt not in argv
+        assert cmd.stdin_path is not None and cmd.stdin_path.read_text() == TASK.prompt
+
+    def test_models_json(self, tmp_path: Path) -> None:
+        PiAdapter().build_command(TASK, EP, tmp_path)
+        models = json.loads((tmp_path / "pi_agent" / "models.json").read_text())
+        provider = models["providers"]["exaforge"]
+        assert provider["baseUrl"] == f"{EP.url}/v1"
+        assert provider["api"] == "openai-completions"
+        assert provider["apiKey"] == "$EXAFORGE_SWARM_API_KEY"  # from the env
+        assert provider["models"] == [{"id": "ergo"}]
+
+    def test_limits(self, tmp_path: Path) -> None:
+        ep = EndpointRef(EP.url, "ergo", max_model_len=131072)
+        adapter = get_harness("pi", max_output_tokens=8192, api="openai-responses")
+        adapter.build_command(TASK, ep, tmp_path)
+        models = json.loads((tmp_path / "pi_agent" / "models.json").read_text())
+        provider = models["providers"]["exaforge"]
+        assert provider["api"] == "openai-responses"
+        assert provider["models"] == [
+            {"id": "ergo", "maxTokens": 8192, "contextWindow": 131072}
+        ]
+        assert adapter.output_tokens_per_call() == 8192
+        assert PiAdapter().output_tokens_per_call() == 16384  # Pi's default
+        for bad in (0, -1, "8k", True):
+            with pytest.raises(ValueError, match="positive integer"):
+                PiAdapter(max_output_tokens=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="api must be"):
+            PiAdapter(api="anthropic-messages")
+
+    def test_env(self, tmp_path: Path) -> None:
+        env = PiAdapter().build_command(TASK, EP, tmp_path).env
+        assert env["EXAFORGE_SWARM_API_KEY"] == "dummy"
+        assert env["HOME"] == str(tmp_path / "home") and (tmp_path / "home").is_dir()
+        assert inherited_keys(env, {"HOME", "EXAFORGE_SWARM_API_KEY"}) == set()
+        assert_no_secret_leaks(env)
+        assert_proxy_exempt(env)
+
+    def test_tools(self, tmp_path: Path) -> None:
+        argv = PiAdapter().build_command(AgentTask("i", "p"), EP, tmp_path).argv
+        assert "--no-tools" in argv and "--tools" not in argv
+        task = AgentTask("i", "p", ("Read", "read", "Glob", "bash"))
+        argv = PiAdapter().build_command(task, EP, tmp_path).argv
+        assert argv[argv.index("--tools") + 1] == "read,find,bash"
+        assert PiAdapter().check_tools(["Bash", "Glob", "write"]) == []
+        (warning,) = PiAdapter().check_tools(["Bash", "WebFetch"])
+        assert "WebFetch" in warning and "drops unknown names" in warning
+
+
+def _pi_events(*events: dict) -> str:
+    return "\n".join(json.dumps(e) for e in events) + "\n"
+
+
+SETTLED = {"type": "agent_settled", "aborted": False}
+
+
+def _pi_message(text: str = "", stop: str = "stop", **extra: object) -> dict:
+    message = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}] if text else [],
+        "usage": {"input": 100, "output": 20, "cacheRead": 50, "cacheWrite": 0},
+        "stopReason": stop,
+    }
+    message.update(extra)
+    return {"type": "message_end", "message": message}
+
+
+class TestPiParsing:
+    def test_success(self, tmp_path: Path) -> None:
+        tool_call = _pi_message(
+            content=[{"type": "toolCall", "name": "bash", "arguments": {}}],
+            stop="toolUse",
+        )
+        out = _pi_events(
+            {"type": "session", "id": "s1"},
+            {"type": "message_end", "message": {"role": "user", "content": "p"}},
+            tool_call,
+            {"type": "tool_execution_end", "toolName": "bash", "isError": False},
+            {"type": "turn_end"},
+            _pi_message('{"a": 1}'),
+            {"type": "turn_end"},
+            {"type": "agent_settled", "aborted": False},
+        )
+        result = PiAdapter().parse_result(0, out, "", tmp_path)
+        assert result.ok and not result.malformed and result.answer == '{"a": 1}'
+        assert result.usage is not None
+        assert (result.usage.input_tokens, result.usage.output_tokens) == (300, 40)
+        assert result.num_turns == 2
+        assert result.meta["tool_calls"] == 1 and result.meta["session_id"] == "s1"
+
+    def test_failed_run_exits_zero(self, tmp_path: Path) -> None:
+        """Pi's JSON mode exits 0 although every call failed (seen with a
+        refused connection): only the events say so."""
+        out = _pi_events(
+            _pi_message(stop="error", errorMessage="Connection error.: ECONNREFUSED"),
+            {
+                "type": "auto_retry_end",
+                "success": False,
+                "finalError": "Connection error.",
+            },
+            {"type": "agent_settled", "aborted": False},
+        )
+        result = PiAdapter().parse_result(0, out, "", tmp_path)
+        assert not result.ok and not result.malformed
+        assert "ECONNREFUSED" in result.error and "retries exhausted" in result.error
+
+    @pytest.mark.parametrize(
+        "events, needle",
+        [
+            ([_pi_message("partial", stop="length"), SETTLED], "output token limit"),
+            ([_pi_message("x", stop="aborted"), SETTLED], "aborted"),
+            ([_pi_message("x"), {"type": "agent_settled", "aborted": True}], "aborted"),
+            ([_pi_message("x")], "without agent_settled"),
+        ],
+    )
+    def test_incomplete_runs_fail(
+        self, tmp_path: Path, events: list, needle: str
+    ) -> None:
+        result = PiAdapter().parse_result(0, _pi_events(*events), "", tmp_path)
+        assert not result.ok and needle in result.error
+
+    @pytest.mark.parametrize(
+        "stdout", ["", "Error: Unknown option: --x", '{"type": "session"}']
+    )
+    def test_malformed(self, tmp_path: Path, stdout: str) -> None:
+        result = PiAdapter().parse_result(1, stdout, "boom on stderr", tmp_path)
+        assert result.malformed and "boom on stderr" in result.error
+
+
 class TestHealthcheck:
     def test_missing_binary_is_reported_clearly(self) -> None:
         report = CodexAdapter("definitely-not-a-codex-binary").healthcheck()
@@ -601,6 +752,7 @@ ALL_ADAPTERS = [
     OpenClaudeAdapter,
     ClaudeCodeAdapter,
     CodexAdapter,
+    PiAdapter,
 ]
 
 
@@ -647,7 +799,7 @@ def test_generated_paths_are_absolute(adapter: type, tmp_path: Path) -> None:
 
 
 def test_registry() -> None:
-    assert set(HARNESSES) == {"openclaude", "claude_code", "codex"}
+    assert set(HARNESSES) == {"openclaude", "claude_code", "codex", "pi"}
     with pytest.raises(ValueError, match="Unknown harness"):
         get_harness("aider")
     with pytest.raises(TypeError, match="harness_options"):

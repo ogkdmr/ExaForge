@@ -1,0 +1,293 @@
+"""Pi coding agent adapter (OpenAI chat-completions endpoint), issue #8.
+
+Status: **mock-verified** with Pi 1.8.0 (``npm install -g
+@earendil-works/pi-coding-agent@1.8.0``; the older ``@mariozechner`` package
+is deprecated) against a local chat-completions mock: the ``bash`` tool ran
+and the answer was right; endpoint verification (vLLM with Ergo) is
+pending.
+
+Each agent gets an empty ``HOME`` and its own Pi config directory
+(``--agent-dir``) inside its workdir, holding a generated ``models.json``
+with one custom provider: ``baseUrl = http://<ep>/v1``, the chosen API
+(``openai-completions`` by default; vLLM also serves ``openai-responses``),
+the served model, and a dummy key read from :data:`KEY_ENV`.  Then::
+
+    <prompt on stdin> | pi --mode json --no-session --agent-dir <workdir>/pi_agent \\
+        --provider exaforge --model <model> --offline --no-approve \\
+        --no-extensions --no-skills --no-prompt-templates --no-themes \\
+        --no-context-files --no-mcp --tools bash
+
+What the mock showed, and why the flags are what they are:
+
+* Piped stdin becomes the prompt; ``--mode json`` prints JSONL events
+  (``message_end`` per message with ``usage`` and ``stopReason``,
+  ``tool_execution_end``, ``agent_settled``).
+* **JSON mode exits 0 even when every model call failed** (connection
+  refused, three retries): the failure is only in the events (an assistant
+  message with ``stopReason: "error"`` and ``errorMessage``,
+  ``auto_retry_end`` with ``success: false``), so :meth:`parse_result`
+  judges the run from the events, never from the exit code alone.
+* Pi has no permission prompts: every allowlisted tool call runs.  Tool
+  names are lower case and **an unknown name is dropped silently** (with
+  ``--tools Bash`` the model got no tools at all), so Claude-style names
+  in ``agent.tools`` are mapped (:data:`TOOL_NAMES`) and anything else is
+  warned about.  No tools means ``--no-tools``.
+* ``--offline`` stops the startup version check and model-catalog refresh;
+  the ``--no-*`` flags keep extensions, skills, prompt templates, themes,
+  AGENTS.md/CLAUDE.md and MCP servers out; ``--no-approve`` ignores
+  project-local ``.pi`` files.  No requests besides the endpoint's were
+  seen through a logging proxy.
+* The ``bash`` tool runs a non-login shell with the agent's environment
+  (plus ``PI_*`` session variables).
+* Each call asks for ``max_completion_tokens`` = the model's ``maxTokens``
+  (Pi's default 16384; the ``max_output_tokens`` option), and
+  ``contextWindow`` is the endpoint's ``max_model_len`` when known.
+  Streaming usage is requested (``stream_options.include_usage``), which
+  vLLM honours, so token budgets apply.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from exaforge.swarm.harness.base import (
+    DUMMY_API_KEY,
+    AgentTask,
+    EndpointRef,
+    HarnessAdapter,
+    HarnessCommand,
+    HarnessResult,
+    TokenUsage,
+    require_absolute,
+)
+
+PROVIDER_ID = "exaforge"
+KEY_ENV = "EXAFORGE_SWARM_API_KEY"
+APIS = ("openai-completions", "openai-responses")
+
+#: Claude-style tool names (as other harnesses use them) -> Pi's built-ins.
+TOOL_NAMES = {
+    "Bash": "bash",
+    "Read": "read",
+    "Edit": "edit",
+    "Write": "write",
+    "Grep": "grep",
+    "Glob": "find",
+    "LS": "ls",
+}
+BUILTIN_TOOLS = frozenset(TOOL_NAMES.values())
+
+#: What Pi 1.8.0 requests per call for a ``models.json`` model without
+#: ``maxTokens``.
+DEFAULT_MAX_OUTPUT_TOKENS = 16384
+
+_ISOLATION_FLAGS = (
+    "--offline",
+    "--no-approve",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-context-files",
+    "--no-mcp",
+)
+
+
+def pi_tools(tools: Sequence[str]) -> list[str]:
+    """``agent.tools`` in Pi's names, de-duplicated, order kept."""
+    return list(dict.fromkeys(TOOL_NAMES.get(t, t) for t in tools))
+
+
+class PiAdapter(HarnessAdapter):
+    """Run ``pi --mode json`` against an OpenAI-compatible ``/v1`` endpoint."""
+
+    name = "pi"
+    default_binary = "pi"
+    verification = (
+        "mock-verified (Pi 1.8.0 against a local chat-completions mock); "
+        "endpoint verification pending (vLLM with Ergo)"
+    )
+    install_hint = (
+        "Install with `npm install -g @earendil-works/pi-coding-agent@1.8.0`."
+    )
+
+    def __init__(
+        self,
+        binary: str | None = None,
+        *,
+        api: str = "openai-completions",
+        max_output_tokens: int | None = None,
+        api_key: str = DUMMY_API_KEY,
+        extra_args: Sequence[str] = (),
+    ) -> None:
+        if api not in APIS:
+            raise ValueError(f"api must be one of {APIS}, got {api!r}")
+        if max_output_tokens is not None and (
+            isinstance(max_output_tokens, bool)
+            or not isinstance(max_output_tokens, int)
+            or max_output_tokens < 1
+        ):
+            raise ValueError(
+                "max_output_tokens must be a positive integer, "
+                f"got {max_output_tokens!r}"
+            )
+        super().__init__(binary, api_key=api_key, extra_args=extra_args)
+        self.api = api
+        self.max_output_tokens = max_output_tokens
+
+    def render_models(self, endpoint: EndpointRef) -> dict[str, Any]:
+        """The per-agent ``models.json``."""
+        model: dict[str, Any] = {"id": endpoint.model}
+        if self.max_output_tokens is not None:
+            model["maxTokens"] = self.max_output_tokens
+        if endpoint.max_model_len:
+            model["contextWindow"] = int(endpoint.max_model_len)
+        return {
+            "providers": {
+                PROVIDER_ID: {
+                    "name": "ExaForge swarm endpoint",
+                    "baseUrl": f"{endpoint.url}/v1",
+                    "api": self.api,
+                    "apiKey": f"${KEY_ENV}",  # read from the environment
+                    "models": [model],
+                }
+            }
+        }
+
+    def build_command(
+        self, task: AgentTask, endpoint: EndpointRef, workdir: Path
+    ) -> HarnessCommand:
+        agent_dir = require_absolute(workdir) / "pi_agent"
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        (agent_dir / "models.json").write_text(
+            json.dumps(self.render_models(endpoint), indent=2), encoding="utf-8"
+        )
+        env = self.base_env(task, endpoint, workdir)
+        env[KEY_ENV] = self.api_key
+        argv = [
+            self.binary,
+            "--mode",
+            "json",
+            "--no-session",
+            "--agent-dir",
+            str(agent_dir),
+            "--provider",
+            PROVIDER_ID,
+            "--model",
+            endpoint.model,
+            *_ISOLATION_FLAGS,
+        ]
+        tools = pi_tools(task.tools)
+        argv += ["--tools", ",".join(tools)] if tools else ["--no-tools"]
+        argv += self.extra_args
+        return HarnessCommand(argv, env, stdin_path=self.write_prompt(task, workdir))
+
+    def parse_result(
+        self, returncode: int, stdout: str, stderr: str, workdir: Path
+    ) -> HarnessResult:
+        events: list[dict[str, Any]] = []
+        for line in stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and "type" in event:
+                events.append(event)
+        if not any(e["type"] == "message_end" for e in events):
+            tail = stderr.strip()[-500:]
+            return HarnessResult(
+                ok=False,
+                malformed=True,
+                error=f"no Pi message events on stdout (exit {returncode})"
+                + (f": {tail}" if tail else ""),
+            )
+
+        last: dict[str, Any] | None = None  # the last assistant message
+        usage: TokenUsage | None = None
+        meta: dict[str, Any] = {"events": len(events), "tool_calls": 0}
+        errors: list[str] = []
+        num_turns = 0
+        settled = False
+        for event in events:
+            kind = event["type"]
+            if kind == "session":
+                meta["session_id"] = event.get("id")
+            elif kind == "turn_end":
+                num_turns += 1
+            elif kind == "tool_execution_end":
+                meta["tool_calls"] += 1
+                if event.get("isError"):
+                    meta["tool_errors"] = meta.get("tool_errors", 0) + 1
+            elif kind == "auto_retry_end" and event.get("success") is False:
+                errors.append(f"retries exhausted: {event.get('finalError')}")
+            elif kind == "agent_settled":
+                settled = True
+                if event.get("aborted"):
+                    errors.append("the run was aborted")
+            elif kind == "message_end":
+                message = event.get("message") or {}
+                if message.get("role") != "assistant":
+                    continue
+                last = message
+                u = message.get("usage")
+                if isinstance(u, dict):
+                    usage = usage or TokenUsage()
+                    usage.input_tokens += sum(
+                        int(u.get(k) or 0) for k in ("input", "cacheRead", "cacheWrite")
+                    )
+                    usage.output_tokens += int(u.get("output") or 0)
+
+        answer = None
+        if last is not None:
+            meta["stop_reason"] = last.get("stopReason")
+            text = "".join(
+                block.get("text", "")
+                for block in last.get("content") or []
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+            answer = text or None
+            stop = last.get("stopReason")
+            if stop in ("error", "aborted"):
+                errors.insert(0, f"{stop}: {last.get('errorMessage') or 'no detail'}")
+            elif stop == "length":
+                errors.insert(
+                    0, "stopped at the output token limit (stopReason=length)"
+                )
+        if not settled and not errors:
+            errors.append("the run ended without agent_settled")
+        ok = returncode == 0 and not errors
+        error = None
+        if not ok:
+            error = f"harness reported failure (exit {returncode}): " + (
+                "; ".join(dict.fromkeys(errors)) or stderr.strip()[-500:] or "no detail"
+            )
+        if usage is not None and usage.total == 0:
+            usage = None
+        return HarnessResult(
+            ok=ok,
+            answer=answer,
+            usage=usage,
+            num_turns=num_turns or None,
+            error=error[:1000] if error else None,
+            meta=meta,
+        )
+
+    def output_tokens_per_call(self) -> int:
+        return self.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS
+
+    def check_tools(self, tools: Sequence[str]) -> list[str]:
+        unknown = sorted(set(pi_tools(tools)) - BUILTIN_TOOLS)
+        if not unknown:
+            return []
+        return [
+            f"pi has no built-in tools named {unknown} (its tools are "
+            f"{sorted(BUILTIN_TOOLS)}; Claude-style names {sorted(TOOL_NAMES)} are "
+            "mapped). Pi silently drops unknown names, so agents will run without "
+            "them unless an extension provides them."
+        ]

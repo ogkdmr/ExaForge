@@ -54,7 +54,7 @@ def test_help() -> None:
 
 
 @pytest.mark.parametrize(
-    "harness", ["openclaude", "claude_code", "codex"]
+    "harness", ["openclaude", "claude_code", "codex", "pi"]
 )
 def test_toy_example_end_to_end(
     tmp_path: Path, endpoints_txt: Path, fake_harness: str, harness: str
@@ -257,7 +257,7 @@ def test_bad_placement_and_harness(tmp_path: Path, endpoints_txt: Path) -> None:
     )
     assert result.exit_code == 2
     result = swarm_run(
-        tmp_path, "--endpoints", str(endpoints_txt), "--harness", "pi"
+        tmp_path, "--endpoints", str(endpoints_txt), "--harness", "aider"
     )
     assert result.exit_code == 2 and "Unknown harness" in result.output
 

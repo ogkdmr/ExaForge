@@ -12,7 +12,8 @@ Mimics the output of the real CLIs, chosen by its arguments:
 * otherwise: one Claude-style ``{"type": "result", ...}`` object.
 
 ``--version`` prints a version line; ``<fake> sandbox ... -- <cmd>`` runs
-``<cmd>`` (Codex's sandbox probe).
+``<cmd>`` (Codex's sandbox probe).  Like the CLIs it writes UTF-8 and puts
+non-ASCII characters in its JSON raw, never as ``\\u`` escapes.
 
 Behaviour comes from the prompt (stdin, or ``--query=``):
 ``FAKE_MODE=<mode>`` with mode one of ``ok`` (default), ``sleep``
@@ -53,6 +54,12 @@ def log(event):
     if path:
         with open(path, "a") as fh:
             fh.write(f"{event} {time.time():.6f} {os.getpid()}\n")
+
+
+def print_json(obj):
+    """One JSON line on stdout, as the real CLIs write it: non-ASCII raw
+    (Node's JSON.stringify, Rust's serde_json), never as \\u escapes."""
+    print(json.dumps(obj, ensure_ascii=False))
 
 
 def style_of(argv):
@@ -105,17 +112,17 @@ def sleeper(new_session):
 
 def emit_codex(argv, text, usage, is_error):
     out = argv[argv.index("--output-last-message") + 1]
-    print(json.dumps({"type": "thread.started", "thread_id": "fake-thread"}))
-    print(json.dumps({"type": "turn.started"}))
+    print_json({"type": "thread.started", "thread_id": "fake-thread"})
+    print_json({"type": "turn.started"})
     if is_error:
-        print(json.dumps({"type": "turn.failed", "error": {"message": text}}))
+        print_json({"type": "turn.failed", "error": {"message": text}})
         return 1
     item = {"id": "item_0", "type": "agent_message", "text": text}
-    print(json.dumps({"type": "item.completed", "item": item}))
-    with open(out, "w") as fh:
+    print_json({"type": "item.completed", "item": item})
+    with open(out, "w", encoding="utf-8") as fh:
         fh.write(text)
     u = {"input_tokens": usage[0], "cached_input_tokens": 0, "output_tokens": usage[1]}
-    print(json.dumps({"type": "turn.completed", "usage": u}))
+    print_json({"type": "turn.completed", "usage": u})
     return 0
 
 
@@ -142,7 +149,7 @@ def emit_pi(text, usage, is_error):
         {"type": "agent_end", "messages": [message], "willRetry": False},
         {"type": "agent_settled", "aborted": False},
     ):
-        print(json.dumps(event))
+        print_json(event)
     return 0  # like Pi: JSON mode exits 0 even when the run failed
 
 
@@ -214,7 +221,7 @@ def emit_claude(text, usage, is_error):
             "output_tokens": usage[1],
         },
     }
-    print(json.dumps(envelope))
+    print_json(envelope)
     return 1 if is_error else 0
 
 
@@ -232,6 +239,8 @@ def emit(argv, style, text, usage, is_error=False):
 
 
 def main():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")  # as the CLIs, whatever the locale
     argv = sys.argv
     if "--version" in argv:
         print("fake-harness 0.0.1")
@@ -266,17 +275,17 @@ def main():
         n = int(early.group(1))
         if style == "codex":
             u = {"input_tokens": n, "cached_input_tokens": 0, "output_tokens": n}
-            print(json.dumps({"type": "turn.completed", "usage": u}))
+            print_json({"type": "turn.completed", "usage": u})
         else:
             u = {"input": n, "output": n, "cacheRead": 0, "cacheWrite": 0}
             message = {"role": "assistant", "content": [], "usage": u}
-            print(json.dumps({"type": "message_end", "message": message}))
+            print_json({"type": "message_end", "message": message})
     if "FAKE_EARLY_FAILURE=1" in prompt and style == "codex":
         failed = {"type": "turn.failed", "error": {"message": "early failure"}}
-        print(json.dumps(failed))
+        print_json(failed)
     elif "FAKE_EARLY_FAILURE=1" in prompt and style == "pi":
         failed = {"type": "auto_retry_end", "success": False, "finalError": "early"}
-        print(json.dumps(failed))
+        print_json(failed)
     noise = int((re.search(r"FAKE_NOISE=(\d+)", prompt) or [None, "0"])[1])
     if noise:  # a chatty agent: this many bytes of stdout before the result
         line = "noise from a chatty agent\n"

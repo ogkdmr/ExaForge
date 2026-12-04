@@ -447,7 +447,7 @@ def _claude_envelope(**overrides: object) -> str:
         "permission_denials": [{"tool_name": "Write"}],
     }
     env.update(overrides)
-    return json.dumps(env)
+    return json.dumps(env, ensure_ascii=False)  # non-ASCII raw, as JSON.stringify
 
 
 class TestClaudeStyleParsing:
@@ -503,7 +503,8 @@ class TestClaudeStyleParsing:
 
 class TestCodexParsing:
     def _events(self, *events: dict) -> str:
-        return "\n".join(json.dumps(e) for e in events) + "\n"
+        """Codex's JSONL: one event per LF, non-ASCII raw (as serde_json)."""
+        return "\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n"
 
     def test_success_prefers_last_message_file(self, tmp_path: Path) -> None:
         (tmp_path / "last_message.txt").write_text("final from file")

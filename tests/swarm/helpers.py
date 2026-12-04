@@ -3,8 +3,10 @@ checks that processes are gone."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -96,3 +98,22 @@ def marked_processes(marker_prefix: str) -> list[int]:
         ):
             found.append(int(entry.name))
     return found
+
+
+def check_swept_child(pidfile: Path, run_id: str) -> None:
+    """Assert that the detached child that wrote ``<pid> <marker>`` to
+    *pidfile* carried run *run_id*'s cleanup marker and has been killed.
+    The child is killed here in any case, so a failing check (no marker:
+    the regression itself) leaves no process behind."""
+    fields = pidfile.read_text().split()  # the child really started
+    pid = int(fields[0])
+    try:
+        assert len(fields) == 2, (
+            f"no marker in the detached child's environment: {fields}"
+        )
+        assert fields[1].startswith(f"{run_id}/"), fields[1]
+        assert wait_until(lambda: not is_alive(pid)), f"detached child {pid} survived"
+        assert marked_processes(run_id) == []
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)

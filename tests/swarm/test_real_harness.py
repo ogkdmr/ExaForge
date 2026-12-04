@@ -27,12 +27,10 @@ does not check the real model or vLLM.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 from pathlib import Path
 
@@ -42,7 +40,11 @@ from typer.testing import CliRunner
 
 from exaforge.cli import app
 from exaforge.swarm.harness.codex import CodexAdapter
-from tests.swarm.helpers import is_alive, marked_processes, read_jsonl, wait_until
+from tests.swarm.helpers import (
+    check_swept_child,
+    marked_processes,
+    read_jsonl,
+)
 from tests.swarm.mock_endpoint import MODEL, DenyProxy, MockEndpoint
 
 pytestmark = pytest.mark.skipif(
@@ -338,16 +340,7 @@ def test_detached_tool_children_are_swept(
     out = tmp_path / "out"
     (record,) = read_jsonl(out / "results.jsonl") + read_jsonl(out / "quarantine.jsonl")
     assert (record["status"] == "timeout") == (ending == "timed_out"), record
-    fields = pidfile.read_text().split()  # the child really started
-    assert len(fields) == 2, f"no marker in the detached child's environment: {fields}"
-    pid, marker = int(fields[0]), fields[1]
-    try:
-        assert marker.startswith(f"{record['run_id']}/"), marker
-        assert wait_until(lambda: not is_alive(pid)), f"detached child {pid} survived"
-        assert marked_processes(record["run_id"]) == []
-    finally:  # never leave the sleeper behind, even when the test fails
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGKILL)
+    check_swept_child(pidfile, record["run_id"])  # kills it even if a check fails
 
 
 @pytest.mark.parametrize(

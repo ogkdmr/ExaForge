@@ -265,7 +265,8 @@ class HarnessAdapter(ABC):
         return {}
 
     def healthcheck(self, timeout: float = 30.0) -> HealthReport:
-        """Check that the binary exists and answers ``--version``."""
+        """Check that the binary exists and answers ``--version``; the
+        report names it by its absolute path."""
         path = shutil.which(self.binary)
         if path is None:
             hint = f" {self.install_hint}" if self.install_hint else ""
@@ -277,6 +278,9 @@ class HarnessAdapter(ABC):
                 f"{self.name}: executable {self.binary!r} not found on PATH."
                 f"{hint} (adapter status: {self.verification})",
             )
+        # A relative PATH entry (`bin`) gives a relative path, which would not
+        # resolve from another directory (Codex's sandbox probe, the agents).
+        path = os.path.abspath(path)
         try:
             with tempfile.TemporaryDirectory(prefix="exaforge-healthcheck-") as home:
                 proc = subprocess.run(

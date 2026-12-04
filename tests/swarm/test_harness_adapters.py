@@ -1464,6 +1464,23 @@ class TestHealthcheck:
         assert report.ok and report.version == "fake-harness 0.0.1"
         assert report.binary == fake_harness
 
+    def test_relative_path_entry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_harness: str
+    ) -> None:
+        """With a relative PATH entry such as `bin`, the lookup finds
+        `bin/codex`; Codex's sandbox probe runs in a temporary directory,
+        where that does not resolve, so a working install was refused."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        codex = bin_dir / "codex"
+        codex.write_text(f'#!/bin/sh\nexec "{fake_harness}" "$@"\n')
+        codex.chmod(0o755)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PATH", f"bin:{os.environ['PATH']}")
+        report = CodexAdapter("codex").healthcheck()
+        assert report.ok, report.message
+        assert report.binary == str(codex)  # absolute, as every check reports it
+
     def test_failing_version(self, tmp_path: Path) -> None:
         bad = tmp_path / "bad"
         bad.write_text(f"#!/bin/sh\nexec {sys.executable} -c 'raise SystemExit(5)'\n")

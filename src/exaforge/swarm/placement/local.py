@@ -32,6 +32,7 @@ from exaforge.swarm.runner import (
     RESULTS_FILE,
     AgentRunner,
     RunnerConfig,
+    default_scratch_root,
     read_items,
 )
 from exaforge.swarm.scheduler import Scheduler, SwarmEndpoint, VLLMMetricsSource
@@ -168,9 +169,12 @@ def check_layout(job: SwarmJob, bundle_dir: Path) -> None:
     output or scratch inside it would change the hash, and leaving them out
     could hide task files kept there."""
     bundle = Path(bundle_dir).resolve()
-    for flag, value in (("--out", job.out_dir), ("--workdir-root", job.workdir_root)):
-        if value is None:
-            continue
+    scratch = (
+        ("--workdir-root", job.workdir_root)
+        if job.workdir_root is not None
+        else ("the default scratch root ($TMPDIR)", default_scratch_root())
+    )
+    for flag, value in (("--out", job.out_dir), scratch):
         path = Path(value).resolve()
         if path.is_relative_to(bundle) or bundle.is_relative_to(path):
             raise SwarmSetupError(

@@ -399,3 +399,46 @@ def test_a_forced_resume_keeps_the_history(job) -> None:
     assert [h["items_sha256"] for h in history] == [items_a, items_b]
     assert [h["forced"] for h in history] == [False, True]
     assert all(h["recorded_at"] for h in history)
+
+
+def test_a_default_scratch_root_inside_the_bundle_is_refused(
+    tmp_path: Path, fake_harness: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review follow-up: with TMPDIR inside the bundle the default scratch
+    root was not checked, so scratch files changed the bundle hash."""
+    import tempfile
+
+    bundle = tmp_path / "bundle"
+    shutil.copytree(TOY, bundle, ignore=shutil.ignore_patterns("__pycache__"))
+    (bundle / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(bundle / "tmp"))
+    endpoints = tmp_path / "endpoints.txt"
+    endpoints.write_text("node1:8000\n")
+    result = cli.invoke(
+        app,
+        [
+            "swarm",
+            "run",
+            "--bundle",
+            str(bundle),
+            "--items",
+            str(bundle / "items.jsonl"),
+            "--endpoints",
+            str(endpoints),
+            "--harness",
+            "openclaude",
+            "--model",
+            "m",
+            "--harness-bin",
+            fake_harness,
+            "--no-preflight",
+            "--limit",
+            "1",
+            "--out",
+            str(tmp_path / "out"),  # no --workdir-root: the default applies
+        ],
+    )
+    assert result.exit_code == 2, result.output
+    assert "default scratch root" in text(result) and "outside the bundle" in text(
+        result
+    )

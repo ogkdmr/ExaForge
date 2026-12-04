@@ -164,6 +164,12 @@ def item_key(item_id: str) -> str:
     return f"{safe}-{hashlib.sha256(item_id.encode()).hexdigest()}"
 
 
+def default_scratch_root() -> Path:
+    """Where agent workdirs go without ``--workdir-root``: a per-user
+    directory in the node's temp dir (``$TMPDIR``)."""
+    return Path(tempfile.gettempdir()) / f"exaforge-swarm-{getpass.getuser()}"
+
+
 def new_run_id() -> str:
     return f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
@@ -271,11 +277,7 @@ class AgentRunner:
         self.out_dir = Path(out_dir)
         self.config = config or RunnerConfig()
         self.run_id = run_id or new_run_id()
-        root = (
-            Path(workdir_root)
-            if workdir_root
-            else (Path(tempfile.gettempdir()) / f"exaforge-swarm-{getpass.getuser()}")
-        )
+        root = Path(workdir_root) if workdir_root else default_scratch_root()
         # The default root has a predictable name in a shared directory, so
         # it is checked for ownership and tightened before use.
         self._shared_root = None if workdir_root else root

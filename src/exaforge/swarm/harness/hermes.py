@@ -45,7 +45,8 @@ What the mock showed, and why the settings are what they are:
   from preflight, else the ``context_length`` option, else
   :data:`DEFAULT_CONTEXT_LENGTH`.  Memory, the skill curator, the model
   catalog download, language servers, lazy installs and the tirith
-  scanner (whose warning would land on stdout) are off.  The start-up
+  scanner (whose warning would land on stdout) are off, and so is the
+  reasoning display (a box on stdout, before the answer).  The start-up
   update check (PyPI) has no setting, so its 6-hour cache is pre-filled
   with the version :meth:`healthcheck` found (whose own ``--version`` run
   has its PyPI request sent to a closed local port).  It still probes the
@@ -149,6 +150,9 @@ _SWARM_SETTINGS: dict[str, Any] = {
     "model_catalog": {"enabled": False},
     "lsp": {"enabled": False},
     "security": {"allow_lazy_installs": False, "tirith_enabled": False},
+    # -Q still prints a "Reasoning" box for reasoning models (Ergo, gpt-oss),
+    # on stdout, which must carry the answer alone.
+    "display": {"show_reasoning": False},
 }
 
 

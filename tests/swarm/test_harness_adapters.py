@@ -777,6 +777,8 @@ class TestHermes:
         }
         assert config["curator"] == config["model_catalog"] == {"enabled": False}
         assert config["lsp"] == {"enabled": False}
+        # No reasoning box on stdout, which carries the answer.
+        assert config["display"] == {"show_reasoning": False}
         assert config["security"] == {
             "allow_lazy_installs": False,
             "tirith_enabled": False,

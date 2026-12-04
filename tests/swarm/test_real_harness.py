@@ -370,3 +370,18 @@ def test_hermes_incomplete_runs_are_retried_failures(
     (record,) = read_jsonl(tmp_path / "out" / "quarantine.jsonl")
     assert record["status"] == "failed" and record["attempts"] == 2, record
     assert reason in record["reason"]
+
+
+def test_hermes_prints_only_the_answer(tmp_path: Path, hostile_env: DenyProxy) -> None:
+    """With a reasoning model (Ergo, gpt-oss) Hermes printed a "Reasoning"
+    box on stdout before the answer; stdout must hold the answer alone."""
+    binary = find_binary("hermes")
+    if binary is None:
+        pytest.skip("hermes is not installed")
+    prompt = "# Reasoning model\nItem: {id}\nWord: {word}\nReasoning: yes\n"
+    bundle, items = probe_bundle(tmp_path, prompt, "hermes", binary)
+    with MockEndpoint() as mock:
+        result = swarm_run(tmp_path, bundle, items, "hermes", binary, mock.port)
+    assert result.exit_code == 0, result.output
+    (record,) = read_jsonl(tmp_path / "out" / "results.jsonl")
+    assert json.loads(record["result"])["id"] == "probe-1"  # nothing but the JSON

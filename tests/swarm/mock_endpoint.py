@@ -14,14 +14,15 @@ answer proves the tool ran.  A ``Run: <command>`` line in the prompt
 replaces the toy's command (tests use it to look inside the agent's
 shell), ``Background: yes`` asks the tool to run it in the background
 where it can, and a ``Then: <command>`` line adds a second shell call
-whose output becomes the answer.  ``Final: empty`` makes the final chat
-completion reasoning only, without an answer, and ``Final: truncated``
-cuts it off at the token limit.  A request that offers no shell tool (a
-harness's title or summary call) gets a short text answer.  Like vLLM,
-streamed chat completions carry usage only when ``stream_options`` asks
-for it.  Every request is recorded in :attr:`MockEndpoint.requests`.
-:class:`DenyProxy` stands in for the facility proxy and records whatever a
-harness tries to send anywhere else.
+whose output becomes the answer.  ``Reasoning: yes`` adds reasoning (as
+vLLM's reasoning parsers return it) to the answer, ``Final: empty`` makes
+the final chat completion reasoning only, without an answer, and
+``Final: truncated`` cuts it off at the token limit.  A request that
+offers no shell tool (a harness's title or summary call) gets a short
+text answer.  Like vLLM, streamed chat completions carry usage only when
+``stream_options`` asks for it.  Every request is recorded in
+:attr:`MockEndpoint.requests`.  :class:`DenyProxy` stands in for the
+facility proxy and records whatever a harness tries to send anywhere else.
 """
 
 from __future__ import annotations
@@ -299,6 +300,8 @@ class _Handler(BaseHTTPRequestHandler):
         )
         finish = "tool_calls" if tool_call else "stop"
         reasoning = None
+        if re.search(r"^Reasoning: yes$", _text_of(body.get("messages", [])), re.M):
+            reasoning = "The answer is the toy JSON built from the tool's output."
         if final and not tool_call and final.group(1) == "empty":
             # Reasoning only, no answer (seen with Ergo), as vLLM sends it.
             answer, reasoning = "", "The expected tool is likely terminal..."

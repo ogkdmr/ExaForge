@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import os
 import stat
 import tempfile
@@ -31,21 +32,25 @@ _FLAGS = {
 def open_nofollow(path: Path, flags: int, mode: int = FILE_MODE) -> int:
     """``os.open`` that never follows a symlink at *path* and accepts only a
     regular file owned by this user: a planted link (to a file the runner
-    can write) must not be appended to or truncated."""
+    can write) must not be appended to or truncated, and a planted FIFO must
+    not block the run (it is opened non-blocking, then refused)."""
+    not_regular = f"{path} is not a regular file of yours; refusing to write to it"
     try:
-        fd = os.open(path, flags | os.O_NOFOLLOW, mode)
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise PermissionError(
                 f"{path} is a symbolic link; refusing to follow it"
             ) from None
+        if exc.errno == errno.ENXIO:  # a FIFO without a reader, opened for writing
+            raise PermissionError(not_regular) from None
         raise
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            raise PermissionError(
-                f"{path} is not a regular file of yours; refusing to write to it"
-            )
+            raise PermissionError(not_regular)
+        # A regular file: back to ordinary blocking I/O for the writes.
+        fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~os.O_NONBLOCK)
     except BaseException:
         os.close(fd)
         raise

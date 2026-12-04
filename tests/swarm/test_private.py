@@ -105,3 +105,65 @@ def test_an_existing_directory_is_tightened_through_a_descriptor(
     (tmp_path / "file").write_text("x")
     with pytest.raises(PermissionError, match="not a directory"):
         private_dir(tmp_path / "file")
+
+
+def _without_hanging(fifo: Path, call: object) -> object:
+    """Run *call* in a thread; if it blocks on *fifo*, release it by opening
+    the read end, and fail."""
+    import threading
+
+    outcome: dict[str, object] = {}
+
+    def attempt() -> None:
+        try:
+            outcome["value"] = call()  # type: ignore[operator]
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=attempt, daemon=True)
+    worker.start()
+    worker.join(3)
+    if worker.is_alive():
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        worker.join(5)
+        os.close(reader)
+        pytest.fail(f"blocked on the FIFO at {fifo}")
+    return outcome.get("error")
+
+
+@pytest.mark.parametrize("mode_", ["a", "w"])
+def test_a_planted_fifo_is_refused_without_blocking(tmp_path: Path, mode_: str) -> None:
+    """Review follow-up: opening a planted FIFO for writing blocked until a
+    reader appeared, before any attempt timeout applied."""
+    fifo = tmp_path / "results.jsonl"
+    os.mkfifo(fifo, 0o600)
+    error = _without_hanging(fifo, lambda: private_open(fifo, mode_).close())
+    assert isinstance(error, PermissionError) and "not a regular file" in str(error)
+
+
+def test_a_run_with_a_fifo_for_results_does_not_hang(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    import asyncio
+
+    from exaforge.swarm.harness import OpenClaudeAdapter
+    from exaforge.swarm.runner import AgentRunner, RunnerConfig
+    from exaforge.swarm.scheduler import Scheduler, SwarmEndpoint
+    from exaforge.swarm.task import load_bundle
+    from tests.swarm.helpers import echo_item
+
+    out = tmp_path / "out"
+    out.mkdir()
+    os.mkfifo(out / "results.jsonl", 0o600)
+    runner = AgentRunner(
+        load_bundle(echo_bundle),
+        OpenClaudeAdapter(fake_harness),
+        Scheduler([SwarmEndpoint("http://node1:8000", "m")]),
+        out,
+        config=RunnerConfig(timeout_s=30, max_retries=0),
+        workdir_root=tmp_path / "work",
+    )
+    error = _without_hanging(
+        out / "results.jsonl", lambda: asyncio.run(runner.run([echo_item("a")]))
+    )
+    assert isinstance(error, PermissionError) and "not a regular file" in str(error)

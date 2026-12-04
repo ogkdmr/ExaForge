@@ -132,8 +132,8 @@ Every record ends as **exactly one line** in one of two files in `--out`:
 
 | File | Holds |
 |---|---|
-| `results.jsonl` | `status: ok`: the validated `result`, plus `endpoint`, `model`, `usage`, `num_turns`, `attempt_log` |
-| `quarantine.jsonl` | Everything else, never dropped: `status` (`invalid`, `failed`, `timeout`, `malformed`, `budget_exceeded`, `render_error`, `admission_error`, `bad_input`), `reason`, the last 1 MiB of the raw `stdout` (`stdout_truncated` when it was longer), the `stderr_tail`, the parsed answer and validation `errors` |
+| `results.jsonl` | `status: ok`: the validated `result`, plus `endpoint`, `model`, `usage`, `num_turns`, `attempt_log` (one entry per attempt; an attempt that did not succeed keeps the first and last 4 KiB of its stderr, as `stderr_head`, `stderr_tail` and `stderr_bytes` below, so a crash that a retry got past stays on record) |
+| `quarantine.jsonl` | Everything else, never dropped: `status` (`invalid`, `failed`, `timeout`, `malformed`, `budget_exceeded`, `render_error`, `admission_error`, `bad_input`), `reason`, the last 1 MiB of the raw `stdout` (`stdout_truncated` when it was longer), the last attempt's stderr as `stderr_head` and `stderr_tail`, its first and last 16 KiB (they never overlap, so together they are all of it unless `stderr_bytes`, its size, is larger), the parsed answer and validation `errors` |
 
 `summary.json` has the counts, p50/p95 task time and per-endpoint scheduler statistics, and `job-<run_id>.yaml` records the exact job.
 

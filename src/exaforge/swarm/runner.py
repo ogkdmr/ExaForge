@@ -41,7 +41,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any
@@ -77,7 +77,15 @@ SUMMARY_FILE = "summary.json"
 RETRYABLE = frozenset({"failed", "timeout", "malformed"})
 
 _MAX_STDOUT = 1 << 20  # raw stdout tail kept in a quarantine record
-_MAX_STDERR = 16 << 10  # stderr tail kept in a quarantine record
+#: The stderr a quarantine record keeps: its first and last 16 KiB.  The
+#: head matters as much as the tail: a crash's first message comes first
+#: (Codex 0.173's panic during a panic: the first panic's message, then
+#: the second one's backtrace and the abort).
+_MAX_STDERR = 16 << 10
+#: The stderr kept with each attempt that did not succeed, in
+#: ``attempt_log``: its first and last 4 KiB, so the crash of an attempt
+#: that a retry got past is on record too.
+_ATTEMPT_STDERR = 4 << 10
 #: The most of a harness's stdout the runner reads: its tail, where results
 #: and final events are.  Bounds the runner's memory against a chatty agent.
 _READ_LIMIT = 16 << 20
@@ -226,8 +234,10 @@ class _Outcome:
     result: HarnessResult | None = None
     validation: Validation | None = None
     stdout: str = ""
-    stderr: str = ""
     stdout_cut: bool = False  # stdout.txt was longer than what was read
+    #: For a quarantine record: ``stderr_head``, ``stderr_tail`` and
+    #: ``stderr_bytes`` (see :func:`stderr_ends`).
+    stderr: dict[str, Any] = field(default_factory=dict)
 
 
 ProgressCallback = Callable[[int, int, str, float, str], Any]
@@ -494,7 +504,7 @@ class AgentRunner:
         private_dir(workdir)
         self._attempts += 1
         start = time.monotonic()
-        stdout = stderr = ""
+        stdout = ""
         stdout_cut = False
         status: str
         error: str | None
@@ -539,6 +549,10 @@ class AgentRunner:
         }
         if result is not None and result.usage is not None:
             record["usage"] = result.usage.to_dict()
+        kept_stderr: dict[str, Any] = {}
+        if status != "ok":  # its stderr's start and end, before it is deleted
+            record.update(stderr_ends(workdir / STDERR_FILE, _ATTEMPT_STDERR))
+            kept_stderr = stderr_ends(workdir / STDERR_FILE, _MAX_STDERR)
         if self.config.keep_workdirs:
             record["workdir"] = str(workdir)
         else:
@@ -551,7 +565,9 @@ class AgentRunner:
             status,
             duration,
         )
-        return _Outcome(status, record, result, validation, stdout, stderr, stdout_cut)
+        return _Outcome(
+            status, record, result, validation, stdout, stdout_cut, kept_stderr
+        )
 
     async def _execute(
         self, cmd: HarnessCommand, workdir: Path, marker: str
@@ -701,7 +717,7 @@ class AgentRunner:
                 record["stdout_truncated"] = outcome.stdout_cut or len(kept) < len(
                     outcome.stdout
                 )
-                record["stderr_tail"] = outcome.stderr[-_MAX_STDERR:]
+                record.update(outcome.stderr)
             self._write(self._quarantine, record)
             if self.on_failure is not None:
                 self.on_failure(item_id, f"{status}: {record['reason']}")
@@ -764,6 +780,33 @@ def _read_tail(path: Path, limit: int) -> tuple[str, bool]:
     except OSError:
         return "", False
     return data.decode("utf-8", errors="replace"), size > limit
+
+
+def stderr_ends(path: Path, limit: int) -> dict[str, Any]:
+    """The start and the end of a harness's stderr file, for a record.
+
+    ``stderr_tail`` is its last *limit* bytes and ``stderr_head`` up to
+    *limit* bytes before them (empty when the tail holds it all), so the
+    two never overlap: together they are the whole file, unless it had
+    more than ``2 * limit`` bytes (``stderr_bytes``), whose middle is then
+    left out.  A missing file gives empty strings and 0.
+    """
+    try:
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            cut = max(0, size - limit)  # where the tail starts
+            fh.seek(0)
+            head = fh.read(min(limit, cut))
+            fh.seek(cut)
+            tail = fh.read(limit)
+    except OSError:
+        head = tail = b""
+        size = 0
+    return {
+        "stderr_head": head.decode("utf-8", errors="replace"),
+        "stderr_tail": tail.decode("utf-8", errors="replace"),
+        "stderr_bytes": size,
+    }
 
 
 def _now() -> str:

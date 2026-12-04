@@ -1,4 +1,4 @@
-"""Checks for the Ergo Aegis configs (written for the Aegis ``ergo-support`` fields)."""
+"""Checks for the Ergo Aegis configs (fields of Aegis >= e8704d5, the pyproject pin)."""
 
 from __future__ import annotations
 
@@ -42,6 +42,12 @@ class TestErgoConfig:
         assert cfg["queue"] == "debug"
         assert cfg["startup_timeout"] == 1800
         assert "hf_token" not in cfg
+
+    def test_staged_over_both_tmpfs_mounts(self) -> None:
+        # 626 GB does not fit one 504G tmpfs; the default stage_dirs is [/tmp].
+        cfg = _load("ergo.yaml")
+        assert cfg["stage_dirs"] == ["/tmp", "/dev/shm"]
+        assert cfg["ram_headroom_gb"] == 200
 
     def test_one_twelve_tile_instance(self) -> None:
         (m,) = _load("ergo.yaml")["models"]

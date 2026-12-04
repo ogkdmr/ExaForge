@@ -320,6 +320,18 @@ class CodexAdapter(HarnessAdapter):
             meta=meta,
         )
 
+    def thread_env(self) -> dict[str, str]:
+        """``TOKIO_WORKER_THREADS`` for every Codex process the adapter starts:
+        the agents, and the ``--version`` and sandbox checks, which would
+        otherwise each need a full runtime's threads (one per CPU) on a node
+        that capped agents still fit (#29)."""
+        if self.worker_threads is None:
+            return {}
+        return {"TOKIO_WORKER_THREADS": str(self.worker_threads)}
+
+    def version_env(self) -> dict[str, str]:
+        return self.thread_env()
+
     def healthcheck(self, timeout: float = 30.0) -> HealthReport:
         """``codex --version``, then one command through the configured
         sandbox: a sandbox that cannot start fails every command while
@@ -367,7 +379,8 @@ class CodexAdapter(HarnessAdapter):
                     text=True,
                     timeout=timeout,
                     cwd=tmp,
-                    env={**harness_env(), "HOME": str(home), "CODEX_HOME": tmp},
+                    env={**harness_env(), "HOME": str(home), "CODEX_HOME": tmp,
+                         **self.thread_env()},
                     stdin=subprocess.DEVNULL,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:

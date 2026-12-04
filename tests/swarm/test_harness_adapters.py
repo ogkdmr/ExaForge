@@ -428,6 +428,29 @@ class TestCodex:
             with pytest.raises(ValueError, match="worker_threads"):
                 CodexAdapter(worker_threads=bad)  # type: ignore[arg-type]
 
+    def test_checks_run_with_the_thread_cap_too(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The --version and sandbox checks start Codex runtimes as well: left
+        uncapped they need one thread per CPU each, and can fail on a busy node
+        where capped agents still fit (review of #32)."""
+        seen: list[dict[str, str]] = []
+
+        def fake_run(cmd, **kw):  # type: ignore[no-untyped-def]
+            seen.append(kw["env"])
+            out = "codex-cli 0.173.0" if "--version" in cmd else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        adapter = CodexAdapter("/bin/true", sandbox="workspace-write")
+        adapter.healthcheck()
+        assert len(seen) == 2  # --version, then the sandbox probe
+        assert all(env.get("TOKIO_WORKER_THREADS") == "4" for env in seen)
+        seen.clear()
+        get_harness("codex", binary="/bin/true", worker_threads=None,
+                    sandbox="workspace-write").healthcheck()
+        assert seen and all("TOKIO_WORKER_THREADS" not in env for env in seen)
+
     def test_schema_file_and_danger_mode(self, tmp_path: Path) -> None:
         task = AgentTask("i", "p", (), {"type": "object"})
         cmd = CodexAdapter(sandbox="danger-full-access").build_command(

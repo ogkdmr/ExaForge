@@ -17,6 +17,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from exaforge.swarm.harness.base import check_env_passthrough
+from exaforge.swarm.private import write_private
 from exaforge.swarm.runner import RunnerConfig
 from exaforge.swarm.task import TaskManifest
 
@@ -67,7 +68,6 @@ class SwarmJob(BaseModel):
         )
 
     def write_yaml(self, path: Path) -> None:
-        path.write_text(
-            yaml.safe_dump(json.loads(self.model_dump_json()), sort_keys=False),
-            encoding="utf-8",
+        write_private(
+            path, yaml.safe_dump(json.loads(self.model_dump_json()), sort_keys=False)
         )

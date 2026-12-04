@@ -55,6 +55,7 @@ from exaforge.swarm.harness.base import (
     HarnessResult,
     check_env_passthrough,
 )
+from exaforge.swarm.private import private_dir, private_open, write_private
 from exaforge.swarm.scheduler import AdmissionError, Lease, Scheduler
 from exaforge.swarm.task import SwarmTask, Validation
 
@@ -266,6 +267,9 @@ class AgentRunner:
             if workdir_root
             else (Path(tempfile.gettempdir()) / f"exaforge-swarm-{getpass.getuser()}")
         )
+        # The default root has a predictable name in a shared directory, so
+        # it is checked for ownership and tightened before use.
+        self._shared_root = None if workdir_root else root
         # Absolute: harnesses run with their attempt dir as cwd, so a relative
         # root would make every generated path resolve beneath it again.
         self.work_root = (root / self.run_id).resolve()
@@ -289,7 +293,10 @@ class AgentRunner:
 
     async def run(self, items: Iterable[dict[str, Any] | BadLine]) -> dict[str, Any]:
         """Process *items*; return (and write) the run summary."""
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        private_dir(self.out_dir)
+        if self._shared_root is not None:
+            private_dir(self._shared_root)
+        private_dir(self.work_root)
         results_path = self.out_dir / RESULTS_FILE
         quarantine_path = self.out_dir / QUARANTINE_FILE
         for path in (results_path, quarantine_path):
@@ -298,8 +305,8 @@ class AgentRunner:
         started, started_at = time.monotonic(), _now()
         interrupted = False
         with (
-            open(results_path, "a", encoding="utf-8") as res,
-            open(quarantine_path, "a", encoding="utf-8") as qua,
+            private_open(results_path, "a") as res,
+            private_open(quarantine_path, "a") as qua,
         ):
             self._results, self._quarantine = res, qua
             try:
@@ -452,7 +459,7 @@ class AgentRunner:
         workdir = self.work_root / key / f"attempt{attempt_no}"
         assert workdir.is_absolute(), workdir
         shutil.rmtree(workdir, ignore_errors=True)
-        workdir.mkdir(parents=True)
+        private_dir(workdir)
         self._attempts += 1
         start = time.monotonic()
         stdout = stderr = ""
@@ -520,8 +527,8 @@ class AgentRunner:
         """Run *cmd*; return ``(returncode, timed_out, start_error)``."""
         stdin_path = cmd.stdin_path or Path(os.devnull)
         with (
-            open(workdir / "stdout.txt", "wb") as out,
-            open(workdir / "stderr.txt", "wb") as err,
+            private_open(workdir / "stdout.txt", "wb") as out,
+            private_open(workdir / "stderr.txt", "wb") as err,
             open(stdin_path, "rb") as stdin,
         ):
             try:
@@ -761,7 +768,7 @@ def repair_jsonl_tail(path: Path) -> Path | None:
             return None
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         sidecar = path.with_name(f"{path.name}.torn.{stamp}")
-        sidecar.write_bytes(tail)  # archive first, then cut
+        write_private(sidecar, tail)  # archive first, then cut
         fh.truncate(start)
     logger.warning(
         "%s ended in a torn record (%d bytes); moved it to %s", path, len(tail), sidecar

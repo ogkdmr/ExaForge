@@ -20,6 +20,7 @@ from exaforge.swarm.endpoints import fetch_served_models, load_endpoints, probe_
 from exaforge.swarm.harness import HarnessAdapter, get_harness
 from exaforge.swarm.job import SwarmJob
 from exaforge.swarm.placement.base import Placement, SwarmSetupError
+from exaforge.swarm.private import private_dir, private_open
 from exaforge.swarm.runner import AgentRunner, read_items
 from exaforge.swarm.scheduler import Scheduler, SwarmEndpoint, VLLMMetricsSource
 from exaforge.swarm.task import load_bundle
@@ -34,6 +35,7 @@ class LocalPlacement(Placement):
 
     def run(self, job: SwarmJob) -> dict[str, Any]:
         runner = prepare_runner(job)
+        private_open(Path(job.out_dir) / "monitor.jsonl", "a").close()  # 0600
         monitor = Monitor(
             MonitorConfig(
                 enable_rich=False, log_file=Path(job.out_dir) / "monitor.jsonl"
@@ -121,7 +123,7 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
     unset = [name for name in runner.env_passthrough if name not in os.environ]
     if unset:
         logger.warning("env_passthrough variable(s) not set, so not passed: %s", unset)
-    Path(job.out_dir).mkdir(parents=True, exist_ok=True)
+    private_dir(Path(job.out_dir))
     job.write_yaml(Path(job.out_dir) / f"job-{runner.run_id}.yaml")
     return runner
 

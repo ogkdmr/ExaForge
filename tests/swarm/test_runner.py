@@ -740,3 +740,49 @@ async def test_output_reads_are_capped(
     assert len(kept) <= 16 << 10
     assert kept.rstrip().endswith("this is {not json")  # the tail, not the head
     assert peak < noise // 4  # the runner never held the 8 MiB outputs
+
+
+def _mode(path: Path) -> int:
+    import stat
+
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o000, 0o077])
+async def test_scratch_and_output_are_private(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str, umask: int
+) -> None:
+    """Review follow-up: under umask 022, other users of the node could read
+    prompts, outputs and agent homes."""
+    import os
+
+    out = tmp_path / "out"
+    out.mkdir(mode=0o755)  # pre-existing and too open
+    (out / "results.jsonl").write_text("")
+    os.chmod(out / "results.jsonl", 0o644)
+    (out / "quarantine.jsonl").write_text('{"id": "t", "sta')  # torn tail
+    old = os.umask(umask)
+    try:
+        runner = make_runner(
+            tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), keep_workdirs=True
+        )
+        await runner.run([echo_item("p1"), echo_item("p2", mode="invalid")])
+    finally:
+        os.umask(old)
+    assert _mode(out) == 0o700
+    for name in ("results.jsonl", "quarantine.jsonl", "summary.json"):
+        assert _mode(out / name) == 0o600, name
+    (sidecar,) = out.glob("quarantine.jsonl.torn.*")
+    assert _mode(sidecar) == 0o600
+    (record,) = outputs(runner)[0]
+    workdir = Path(record["attempt_log"][0]["workdir"])
+    for d in (
+        runner.work_root.parent,
+        runner.work_root,
+        workdir.parent,
+        workdir,
+        workdir / "home",
+    ):
+        assert _mode(d) == 0o700, d
+    for name in ("prompt.txt", "stdout.txt", "stderr.txt"):
+        assert _mode(workdir / name) == 0o600, name

@@ -615,3 +615,36 @@ def test_harness_found_through_a_relative_path_entry(
     assert result.exit_code == 0, result.output
     (record,) = read_jsonl(tmp_path / "out" / "results.jsonl")
     assert record["status"] == "ok"  # it used to fail: "could not start 'fake-oc'"
+
+
+def test_cli_output_files_are_private(
+    tmp_path: Path, endpoints_txt: Path, fake_harness: str
+) -> None:
+    import os
+    import stat
+
+    old = os.umask(0o022)
+    try:
+        result = swarm_run(
+            tmp_path,
+            "--endpoints",
+            str(endpoints_txt),
+            "--harness",
+            "openclaude",
+            "--harness-bin",
+            fake_harness,
+            "--model",
+            "m",
+            "--no-preflight",
+            "--limit",
+            "1",
+        )
+    finally:
+        os.umask(old)
+    assert result.exit_code == 0, result.output
+    out = tmp_path / "out"
+    assert stat.S_IMODE(out.stat().st_mode) == 0o700
+    names = sorted(p.name for p in out.iterdir())
+    assert "monitor.jsonl" in names and any(n.startswith("job-") for n in names)
+    for path in out.iterdir():
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600, path.name

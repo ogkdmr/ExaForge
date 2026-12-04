@@ -33,6 +33,8 @@ from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import urlparse
 
+from exaforge.swarm.private import private_dir, write_private
+
 #: The only inherited variables a harness sees (plus ``env_passthrough``).
 ALLOWED_ENV: frozenset[str] = frozenset(
     {
@@ -307,15 +309,14 @@ class HarnessAdapter(ABC):
         env = harness_env(passthrough=task.env_passthrough)
         if endpoint.host:
             add_no_proxy(env, endpoint.host)
-        home = workdir / "home"
-        home.mkdir(parents=True, exist_ok=True)
+        home = private_dir(workdir / "home")
         env["HOME"] = str(home)
         return env
 
     def write_prompt(self, task: AgentTask, workdir: Path) -> Path:
         """Write the prompt to ``workdir/prompt.txt`` (fed on stdin)."""
         path = require_absolute(workdir) / "prompt.txt"
-        path.write_text(task.prompt, encoding="utf-8")
+        write_private(path, task.prompt)
         return path
 
 

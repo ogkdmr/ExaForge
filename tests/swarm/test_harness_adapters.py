@@ -4,11 +4,14 @@ health checks.  No harness binary or network is used, except the fake."""
 from __future__ import annotations
 
 import json
+import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 import tomllib
+import yaml
 
 from exaforge.swarm.harness import (
     HARNESSES,
@@ -16,6 +19,7 @@ from exaforge.swarm.harness import (
     ClaudeCodeAdapter,
     CodexAdapter,
     EndpointRef,
+    HermesAdapter,
     OpenClaudeAdapter,
     PiAdapter,
     get_harness,
@@ -726,6 +730,214 @@ class TestPiParsing:
         assert result.malformed and "boom on stderr" in result.error
 
 
+class TestHermes:
+    def test_command(self, tmp_path: Path) -> None:
+        cmd = HermesAdapter().build_command(TASK, EP, tmp_path)
+        argv = cmd.argv
+        assert argv[:4] == ["hermes", "chat", "-Q", f"--query={TASK.prompt}"]
+        assert argv[argv.index("--provider") + 1] == "exaforge"
+        assert argv[argv.index("-m") + 1] == "ergo"
+        assert argv[argv.index("--toolsets") + 1] == "terminal,file"  # Bash, Read
+        assert argv[argv.index("--source") + 1] == "tool"
+        assert "--yolo" in argv and "--ignore-rules" in argv
+        assert "--max-turns" not in argv
+        assert cmd.stdin_path is None  # the prompt is an argument (no --query-file)
+        assert (tmp_path / "prompt.txt").read_text() == TASK.prompt
+
+    def test_prompt_is_never_an_option(self, tmp_path: Path) -> None:
+        cmd = HermesAdapter().build_command(
+            AgentTask("i", "--yolo is not an option here", ("Bash",)), EP, tmp_path
+        )
+        assert "--query=--yolo is not an option here" in cmd.argv
+
+    def test_config_yaml(self, tmp_path: Path) -> None:
+        HermesAdapter().build_command(TASK, EP, tmp_path)
+        home = tmp_path / "hermes_home"
+        config = yaml.safe_load((home / "config.yaml").read_text())
+        assert config["model"] == {
+            "provider": "exaforge",
+            "default": "ergo",
+            "context_length": 131072,  # the default: no preflight here
+        }
+        assert config["providers"]["exaforge"] == {
+            "name": "ExaForge swarm endpoint",
+            "base_url": f"{EP.url}/v1",
+            "key_env": "EXAFORGE_SWARM_API_KEY",
+            "default_model": "ergo",
+            "api_mode": "chat_completions",
+        }
+        assert config["toolsets"] == ["terminal", "file"]
+        assert config["terminal"] == {"shell_init_files": [str(home / "agent_env.sh")]}
+        assert config["memory"] == {
+            "memory_enabled": False,
+            "user_profile_enabled": False,
+        }
+        assert config["curator"] == config["model_catalog"] == {"enabled": False}
+        assert config["lsp"] == {"enabled": False}
+        assert config["security"] == {
+            "allow_lazy_installs": False,
+            "tirith_enabled": False,
+        }
+
+    def test_context_and_output_limits(self, tmp_path: Path) -> None:
+        ep = EndpointRef(EP.url, "ergo", max_model_len=65536)
+        HermesAdapter().build_command(TASK, ep, tmp_path / "a")
+        config = yaml.safe_load((tmp_path / "a/hermes_home/config.yaml").read_text())
+        assert config["model"]["context_length"] == 65536  # from preflight
+        adapter = get_harness(
+            "hermes", context_length=32768, max_output_tokens=4096, max_turns=12
+        )
+        argv = adapter.build_command(TASK, ep, tmp_path / "b").argv
+        config = yaml.safe_load((tmp_path / "b/hermes_home/config.yaml").read_text())
+        assert config["model"]["context_length"] == 32768  # the option wins
+        assert config["model"]["max_tokens"] == 4096
+        assert argv[argv.index("--max-turns") + 1] == "12"
+        assert adapter.output_tokens_per_call() == 4096
+        assert HermesAdapter().output_tokens_per_call() == 65536  # Hermes's default
+        for option in ("max_output_tokens", "context_length", "max_turns"):
+            with pytest.raises(ValueError, match=option):
+                HermesAdapter(**{option: 0})
+
+    def test_env(self, tmp_path: Path) -> None:
+        env = HermesAdapter().build_command(TASK, EP, tmp_path).env
+        assert env["HERMES_HOME"] == str(tmp_path / "hermes_home")
+        assert env["EXAFORGE_SWARM_API_KEY"] == "dummy"
+        assert env["HOME"] == str(tmp_path / "home")
+        adapter_keys = {"HOME", "HERMES_HOME", "EXAFORGE_SWARM_API_KEY"}
+        assert inherited_keys(env, adapter_keys) == set()
+        assert_no_secret_leaks(env)
+        assert_proxy_exempt(env)
+
+    def test_terminal_gets_the_agent_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The script Hermes sources after the login profile drops what the
+        profile exported and restores the agent's environment exactly
+        (checked by sourcing it in bash), without the endpoint key."""
+        odd_value = 'it\'s $HOME `x` "q" \\ end'
+        monkeypatch.setenv("ODD_VALUE", odd_value)
+        task = AgentTask("i", "p", ("Bash",), env_passthrough=("ODD_VALUE",))
+        cmd = HermesAdapter().build_command(task, EP, tmp_path)
+        script = tmp_path / "hermes_home" / "agent_env.sh"
+        probe = f'export FROM_PROFILE=1 LD_LIBRARY_PATH=/opt/lib; . "{script}"; env -0'
+        out = subprocess.run(
+            ["/bin/bash", "-c", probe],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            check=True,
+        ).stdout
+        seen = dict(v.split("=", 1) for v in out.decode().split("\0") if v and "=" in v)
+        for name in ("PWD", "SHLVL", "_", "OLDPWD"):  # bash's own
+            seen.pop(name, None)
+        expected = {k: v for k, v in cmd.env.items() if k != "EXAFORGE_SWARM_API_KEY"}
+        assert seen == expected
+        assert seen["ODD_VALUE"] == odd_value
+        assert "dummy" not in script.read_text()
+
+    def test_update_check_cache(self, tmp_path: Path) -> None:
+        adapter = HermesAdapter()
+        adapter.build_command(TASK, EP, tmp_path / "a")
+        assert not (tmp_path / "a/hermes_home/.update_check").exists()
+        adapter.version = "0.19.0"  # as healthcheck() found it
+        adapter.build_command(TASK, EP, tmp_path / "b")
+        cache = json.loads((tmp_path / "b/hermes_home/.update_check").read_text())
+        assert cache["ver"] == "0.19.0" and cache["behind"] is None
+        assert cache["rev"] is None and cache["ts"] > 0
+
+    def test_healthcheck_reads_the_version_offline(self, tmp_path: Path) -> None:
+        binary = _executable(
+            tmp_path / "hermes",
+            'env > "$(dirname "$0")/env.txt"\n'
+            'echo "Hermes Agent v0.19.0 (2026.7.20)"\n',
+        )
+        adapter = HermesAdapter(binary)
+        assert adapter.healthcheck().ok and adapter.version == "0.19.0"
+        env = dict(
+            line.split("=", 1)
+            for line in (tmp_path / "env.txt").read_text().splitlines()
+            if "=" in line
+        )
+        assert env["HTTPS_PROXY"] == env["https_proxy"] == "http://127.0.0.1:9"
+        assert env["NO_PROXY"] == env["no_proxy"] == ""
+
+    def test_refusals(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="cannot run without tools"):
+            HermesAdapter().build_command(AgentTask("i", "p"), EP, tmp_path)
+        # "--query=" + prompt + NUL must fit Linux's 131072-byte argument limit.
+        biggest = AgentTask("i", "x" * (131072 - len("--query=") - 1), ("Bash",))
+        HermesAdapter().build_command(biggest, EP, tmp_path)
+        with pytest.raises(ValueError, match="command-line argument"):
+            HermesAdapter().build_command(
+                AgentTask("i", biggest.prompt + "x", ("Bash",)), EP, tmp_path
+            )
+        assert "every agent will fail" in HermesAdapter().check_tools([])[0]
+        assert HermesAdapter().check_tools(["Bash", "WebFetch", "todo"]) == []
+        (warning,) = HermesAdapter().check_tools(["Bash", "Teleport"])
+        assert "Teleport" in warning
+
+
+def _hermes_db(path: Path, **row: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, input_tokens INT,"
+        " output_tokens INT, cache_read_tokens INT, cache_write_tokens INT,"
+        " api_call_count INT, tool_call_count INT, end_reason TEXT)"
+    )
+    con.execute(
+        "INSERT INTO sessions VALUES (:id, :input_tokens, :output_tokens,"
+        " :cache_read_tokens, :cache_write_tokens, :api_call_count,"
+        " :tool_call_count, :end_reason)",
+        {
+            "id": "s1",
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_read_tokens": 50,
+            "cache_write_tokens": 0,
+            "api_call_count": 2,
+            "tool_call_count": 1,
+            "end_reason": None,
+            **row,
+        },
+    )
+    con.commit()
+    con.close()
+
+
+class TestHermesParsing:
+    def test_success_with_usage_from_state_db(self, tmp_path: Path) -> None:
+        _hermes_db(tmp_path / "hermes_home" / "state.db")
+        result = HermesAdapter().parse_result(
+            0, '\n{"a": 1}\n', "\nsession_id: s1\n", tmp_path
+        )
+        assert result.ok and result.answer == '{"a": 1}'
+        assert result.usage is not None
+        assert (result.usage.input_tokens, result.usage.output_tokens) == (150, 20)
+        assert result.num_turns == 2 and result.meta["tool_calls"] == 1
+        assert result.meta["session_id"] == "s1"
+
+    def test_no_state_db(self, tmp_path: Path) -> None:
+        result = HermesAdapter().parse_result(0, "answer", "session_id: s9", tmp_path)
+        assert result.ok and result.answer == "answer" and result.usage is None
+
+    def test_failure(self, tmp_path: Path) -> None:
+        _hermes_db(tmp_path / "hermes_home" / "state.db", end_reason="error")
+        result = HermesAdapter().parse_result(
+            1,
+            "API call failed after 3 retries: Connection error.\n",
+            "\nsession_id: s1\n",
+            tmp_path,
+        )
+        assert not result.ok and not result.malformed and result.answer is None
+        assert "Connection error" in result.error
+        assert result.meta["end_reason"] == "error"
+
+    def test_malformed_without_session(self, tmp_path: Path) -> None:
+        out = "It looks like Hermes isn't configured yet -- no API keys or providers."
+        result = HermesAdapter().parse_result(1, out, "", tmp_path)
+        assert result.malformed and "configured yet" in result.error
+
+
 class TestHealthcheck:
     def test_missing_binary_is_reported_clearly(self) -> None:
         report = CodexAdapter("definitely-not-a-codex-binary").healthcheck()
@@ -753,6 +965,7 @@ ALL_ADAPTERS = [
     ClaudeCodeAdapter,
     CodexAdapter,
     PiAdapter,
+    HermesAdapter,
 ]
 
 
@@ -799,7 +1012,7 @@ def test_generated_paths_are_absolute(adapter: type, tmp_path: Path) -> None:
 
 
 def test_registry() -> None:
-    assert set(HARNESSES) == {"openclaude", "claude_code", "codex", "pi"}
+    assert set(HARNESSES) == {"openclaude", "claude_code", "codex", "pi", "hermes"}
     with pytest.raises(ValueError, match="Unknown harness"):
         get_harness("aider")
     with pytest.raises(TypeError, match="harness_options"):

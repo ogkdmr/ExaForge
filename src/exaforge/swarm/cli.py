@@ -18,7 +18,7 @@ swarm_app = typer.Typer(
 )
 console = Console()
 
-HARNESS_NAMES = ("openclaude", "claude_code", "codex", "pi")
+HARNESS_NAMES = ("openclaude", "claude_code", "codex", "pi", "hermes")
 
 
 @swarm_app.command("run")
@@ -36,7 +36,7 @@ def run(
         help="Aegis endpoints file (host:port per line) or an endpoints YAML.",
     ),
     harness: str = typer.Option(
-        ..., "--harness", help="openclaude | claude_code | codex | pi."
+        ..., "--harness", help="openclaude | claude_code | codex | pi | hermes."
     ),
     concurrency: int = typer.Option(
         8, "-k", "--concurrency", min=1, help="Concurrent agents on this node."

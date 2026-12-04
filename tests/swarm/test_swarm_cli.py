@@ -54,7 +54,7 @@ def test_help() -> None:
 
 
 @pytest.mark.parametrize(
-    "harness", ["openclaude", "claude_code", "codex", "pi"]
+    "harness", ["openclaude", "claude_code", "codex", "pi", "hermes"]
 )
 def test_toy_example_end_to_end(
     tmp_path: Path, endpoints_txt: Path, fake_harness: str, harness: str

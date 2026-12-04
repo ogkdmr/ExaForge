@@ -1,0 +1,386 @@
+"""Hermes Agent adapter (Nous Research; OpenAI chat-completions endpoint),
+issue #9.
+
+Status: **mock-verified** with Hermes Agent 0.19.0 against a local
+chat-completions mock: the ``terminal`` tool ran and the answer was right;
+endpoint verification (vLLM with Ergo) is pending.  0.19.0 is the last
+release on PyPI (``pip install hermes-agent==0.19.0`` into its own venv);
+newer releases ship only through Nous's installer, Docker or Nix, and
+upstream no longer supports pip installs.
+
+Each agent gets an empty ``HOME`` and its own ``HERMES_HOME`` inside its
+workdir, holding a generated ``config.yaml``: a named provider
+(``base_url = http://<ep>/v1``, ``api_mode: chat_completions``, the key
+read from :data:`KEY_ENV`), the served model, its context length and
+per-call ``max_tokens``, and the toolsets from ``agent.tools``.  Then::
+
+    hermes chat -Q --query=<prompt> --provider exaforge -m <model> \\
+        --toolsets terminal --yolo --source tool --ignore-rules
+
+What the mock showed, and why the settings are what they are:
+
+* ``-Q`` prints only the final answer on stdout and ``session_id: <id>``
+  on stderr (output without it is treated as malformed); the exit code is
+  0 on success, 1 when the run failed (the error then replaces the answer
+  on stdout).  Token usage, API calls and tool calls are read from the
+  session's row in ``HERMES_HOME/state.db``.
+* 0.19.0 has no ``--query-file``: the prompt is a command-line argument,
+  so it must stay under Linux's 128 KiB per-argument limit, and other
+  users on the node can read it with ``ps``.
+* ``--yolo`` runs every command without approval (no person is there).
+  Tools are chosen as toolsets (:data:`TOOLSETS` maps Claude-style names);
+  an empty ``--toolsets`` would mean Hermes's full default set (17 tools),
+  so an agent without tools is refused.
+* Without an explicit ``model.context_length`` Hermes looks the model up
+  on openrouter.ai, so it is always set: the endpoint's ``max_model_len``
+  from preflight, else the ``context_length`` option, else
+  :data:`DEFAULT_CONTEXT_LENGTH`.  Memory, the skill curator, the model
+  catalog download, language servers, lazy installs and the tirith
+  scanner (whose warning would land on stdout) are off.  The start-up
+  update check (PyPI) has no setting, so its 6-hour cache is pre-filled
+  with the version :meth:`healthcheck` found (whose own ``--version`` run
+  has its PyPI request sent to a closed local port).  It still probes the
+  endpoint for its server type (``/api/tags``, ``/props``, ``/version``,
+  ...) once per process.
+* Each call asks for ``max_tokens`` = 65536 for a custom provider unless
+  the ``max_output_tokens`` option is set.
+* The ``terminal`` tool builds its environment from a login shell
+  (``bash -l``), so ``/etc/profile`` (Lmod on Aurora) would replace
+  ``PATH`` and add ``LD_LIBRARY_PATH``/``PYTHONPATH``.  A generated
+  ``terminal.shell_init_files`` script puts back the agent's own
+  environment before Hermes takes its snapshot.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import sqlite3
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from exaforge.swarm.harness.base import (
+    DUMMY_API_KEY,
+    AgentTask,
+    EndpointRef,
+    HarnessAdapter,
+    HarnessCommand,
+    HarnessResult,
+    HealthReport,
+    TokenUsage,
+    require_absolute,
+)
+
+PROVIDER_ID = "exaforge"
+KEY_ENV = "EXAFORGE_SWARM_API_KEY"
+ENV_SCRIPT = "agent_env.sh"
+
+#: Claude-style tool names -> the Hermes toolset that provides them.
+TOOLSETS = {
+    "Bash": "terminal",
+    "Read": "file",
+    "Write": "file",
+    "Edit": "file",
+    "Grep": "file",
+    "Glob": "file",
+    "LS": "file",
+    "WebSearch": "web",
+    "WebFetch": "web",
+}
+#: Hermes 0.19.0 toolsets an agent may name directly.
+KNOWN_TOOLSETS = frozenset(
+    {
+        "terminal",
+        "file",
+        "web",
+        "search",
+        "vision",
+        "code_execution",
+        "todo",
+        "browser",
+        "skills",
+        "memory",
+        "session_search",
+        "delegation",
+        "clarify",
+        "image_gen",
+    }
+)
+
+#: What Hermes 0.19.0's ``custom`` provider requests per call by default.
+DEFAULT_MAX_OUTPUT_TOKENS = 65536
+#: Used when neither preflight nor ``context_length`` gives one.
+DEFAULT_CONTEXT_LENGTH = 131072
+#: Linux ``MAX_ARG_STRLEN``: the longest single command-line argument.
+MAX_ARG_BYTES = 131072
+
+_SESSION_ID = re.compile(r"^session_id:\s*(\S+)\s*$", re.M)
+_VERSION = re.compile(r"Hermes Agent v(\S+)")
+
+#: Fixed settings for every agent (see the module docstring).
+_SWARM_SETTINGS: dict[str, Any] = {
+    "memory": {"memory_enabled": False, "user_profile_enabled": False},
+    "curator": {"enabled": False},
+    "model_catalog": {"enabled": False},
+    "lsp": {"enabled": False},
+    "security": {"allow_lazy_installs": False, "tirith_enabled": False},
+}
+
+
+def hermes_toolsets(tools: Sequence[str]) -> list[str]:
+    """``agent.tools`` as Hermes toolsets, de-duplicated, order kept."""
+    return list(dict.fromkeys(TOOLSETS.get(t, t) for t in tools))
+
+
+def restore_env_script(env: dict[str, str]) -> str:
+    """A bash snippet that drops what a login profile exported and
+    re-exports *env* (sourced by Hermes before its environment snapshot)."""
+    lines = [
+        "# Written by ExaForge. Hermes snapshots a login shell for its terminal",
+        "# tool, and /etc/profile may replace PATH or add library paths (Lmod",
+        "# on Aurora); put back the environment the agent was started with.",
+        "unset $(compgen -e) 2>/dev/null",
+    ]
+    lines += [f"export {k}={shlex.quote(v)}" for k, v in sorted(env.items())]
+    return "\n".join(lines) + "\n"
+
+
+class HermesAdapter(HarnessAdapter):
+    """Run ``hermes chat -Q`` against an OpenAI-compatible ``/v1`` endpoint."""
+
+    name = "hermes"
+    default_binary = "hermes"
+    verification = (
+        "mock-verified (Hermes Agent 0.19.0 against a local chat-completions "
+        "mock); endpoint verification pending (vLLM with Ergo)"
+    )
+    install_hint = (
+        "Install it into its own venv (`uv venv --seed --python 3.13 "
+        "~/.venvs/hermes-agent && ~/.venvs/hermes-agent/bin/pip install "
+        "hermes-agent==0.19.0`) and pass --harness-bin ~/.venvs/hermes-agent/bin/hermes."
+    )
+
+    def __init__(
+        self,
+        binary: str | None = None,
+        *,
+        max_output_tokens: int | None = None,
+        context_length: int | None = None,
+        max_turns: int | None = None,
+        api_key: str = DUMMY_API_KEY,
+        extra_args: Sequence[str] = (),
+    ) -> None:
+        for option, value in (
+            ("max_output_tokens", max_output_tokens),
+            ("context_length", context_length),
+            ("max_turns", max_turns),
+        ):
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 1
+            ):
+                raise ValueError(f"{option} must be a positive integer, got {value!r}")
+        super().__init__(binary, api_key=api_key, extra_args=extra_args)
+        self.max_output_tokens = max_output_tokens
+        self.context_length = context_length
+        self.max_turns = max_turns
+        #: Hermes's version, from :meth:`healthcheck` (``None`` until then).
+        self.version: str | None = None
+
+    def healthcheck(self, timeout: float = 30.0) -> HealthReport:
+        report = super().healthcheck(timeout)
+        match = _VERSION.search(report.version or "")
+        self.version = match.group(1) if match else None
+        return report
+
+    def version_env(self) -> dict[str, str]:
+        # `hermes --version` also asks PyPI for a newer release (5 s timeout);
+        # a closed local port makes that fail at once, inside the node.
+        closed = "http://127.0.0.1:9"
+        proxies = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+        return {**{k: closed for k in proxies}, "NO_PROXY": "", "no_proxy": ""}
+
+    def render_config(
+        self, endpoint: EndpointRef, toolsets: Sequence[str], env_script: Path
+    ) -> dict[str, Any]:
+        """The per-agent ``config.yaml`` (as a dict)."""
+        model: dict[str, Any] = {
+            "provider": PROVIDER_ID,
+            "default": endpoint.model,
+            "context_length": self.context_length
+            or endpoint.max_model_len
+            or DEFAULT_CONTEXT_LENGTH,
+        }
+        if self.max_output_tokens is not None:
+            model["max_tokens"] = self.max_output_tokens
+        return {
+            "model": model,
+            "providers": {
+                PROVIDER_ID: {
+                    "name": "ExaForge swarm endpoint",
+                    "base_url": f"{endpoint.url}/v1",
+                    "key_env": KEY_ENV,
+                    "default_model": endpoint.model,
+                    "api_mode": "chat_completions",
+                }
+            },
+            "toolsets": list(toolsets),
+            "terminal": {"shell_init_files": [str(env_script)]},
+            **_SWARM_SETTINGS,
+        }
+
+    def build_command(
+        self, task: AgentTask, endpoint: EndpointRef, workdir: Path
+    ) -> HarnessCommand:
+        toolsets = hermes_toolsets(task.tools)
+        if not toolsets:
+            raise ValueError(
+                "hermes cannot run without tools: an empty --toolsets gives it "
+                "its full default toolset; list at least one tool in agent.tools"
+            )
+        query = (
+            f"--query={task.prompt}"  # `=`: a prompt starting with "-" stays a value
+        )
+        if len(query.encode("utf-8")) + 1 > MAX_ARG_BYTES:  # + the terminating NUL
+            raise ValueError(
+                f"the prompt is {len(task.prompt.encode('utf-8'))} bytes; Hermes 0.19 "
+                "takes it as one command-line argument, which Linux limits to "
+                f"{MAX_ARG_BYTES} bytes"
+            )
+        hermes_home = require_absolute(workdir) / "hermes_home"
+        hermes_home.mkdir(parents=True, exist_ok=True)
+        env = self.base_env(task, endpoint, workdir)
+        env["HERMES_HOME"] = str(hermes_home)
+        env_script = hermes_home / ENV_SCRIPT
+        env_script.write_text(restore_env_script(env), encoding="utf-8")
+        env[KEY_ENV] = self.api_key  # in the environment only, not in a file
+        (hermes_home / "config.yaml").write_text(
+            yaml.safe_dump(self.render_config(endpoint, toolsets, env_script)),
+            encoding="utf-8",
+        )
+        if self.version:
+            # Hermes's own 6-hour cache: "checked just now", so no agent asks
+            # PyPI for a newer version (there is no setting to turn it off).
+            (hermes_home / ".update_check").write_text(
+                json.dumps(
+                    {
+                        "ts": time.time(),
+                        "behind": None,
+                        "rev": None,
+                        "ver": self.version,
+                    }
+                ),
+                encoding="utf-8",
+            )
+        self.write_prompt(task, workdir)  # kept with the workdir for the record
+        argv = [
+            self.binary,
+            "chat",
+            "-Q",
+            query,
+            "--provider",
+            PROVIDER_ID,
+            "-m",
+            endpoint.model,
+            "--toolsets",
+            ",".join(toolsets),
+            "--yolo",
+            "--source",
+            "tool",
+            "--ignore-rules",
+        ]
+        if self.max_turns is not None:
+            argv += ["--max-turns", str(self.max_turns)]
+        argv += self.extra_args
+        return HarnessCommand(argv, env, stdin_path=None)
+
+    def parse_result(
+        self, returncode: int, stdout: str, stderr: str, workdir: Path
+    ) -> HarnessResult:
+        # -Q reports the session on stderr whether the run worked or not;
+        # without it this is not a Hermes result (a crash, a usage error).
+        found = _SESSION_ID.findall(stderr) or _SESSION_ID.findall(stdout)
+        session_id = found[-1] if found else None
+        text = _SESSION_ID.sub("", stdout).strip()
+        if session_id is None:
+            tail = (stderr.strip() or text)[-500:]
+            return HarnessResult(
+                ok=False,
+                malformed=True,
+                error=f"no Hermes session_id in the output (exit {returncode})"
+                + (f": {tail}" if tail else ""),
+            )
+        meta: dict[str, Any] = {"session_id": session_id}
+        row = _session_row(workdir / "hermes_home" / "state.db", session_id)
+        usage = None
+        num_turns = None
+        if row:
+            usage = TokenUsage(
+                sum(
+                    int(row.get(k) or 0)
+                    for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens")
+                ),
+                int(row.get("output_tokens") or 0),
+            )
+            num_turns = row.get("api_call_count") or None
+            meta["tool_calls"] = row.get("tool_call_count")
+            if row.get("end_reason"):
+                meta["end_reason"] = row["end_reason"]
+        if usage is not None and usage.total == 0:
+            usage = None
+        ok = returncode == 0
+        error = None
+        if not ok:
+            detail = text or stderr.strip()[-500:] or "no detail"
+            error = f"harness reported failure (exit {returncode}): {detail}"[:1000]
+        return HarnessResult(
+            ok=ok,
+            answer=text if ok and text else None,
+            usage=usage,
+            num_turns=num_turns,
+            error=error,
+            meta=meta,
+        )
+
+    def output_tokens_per_call(self) -> int:
+        return self.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS
+
+    def check_tools(self, tools: Sequence[str]) -> list[str]:
+        toolsets = hermes_toolsets(tools)
+        if not toolsets:
+            return [
+                "hermes cannot run without tools (an empty --toolsets means its "
+                "full default toolset): every agent will fail; list a tool"
+            ]
+        unknown = sorted(set(toolsets) - KNOWN_TOOLSETS)
+        if not unknown:
+            return []
+        return [
+            f"hermes has no toolsets named {unknown} (Claude-style names "
+            f"{sorted(TOOLSETS)} are mapped to toolsets; known toolsets: "
+            f"{sorted(KNOWN_TOOLSETS)})"
+        ]
+
+
+def _session_row(db: Path, session_id: str | None) -> dict[str, Any] | None:
+    """The ``sessions`` row of *session_id* in Hermes's ``state.db``."""
+    if session_id is None or not db.is_file():
+        return None
+    try:
+        # Not read-only: Hermes uses WAL mode, and a read-only open fails
+        # once the -shm file is gone.  The workdir is the agent's own.
+        con = sqlite3.connect(str(db), timeout=5)
+        try:
+            con.row_factory = sqlite3.Row
+            row = con.execute(
+                "SELECT * FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    return dict(row) if row is not None else None

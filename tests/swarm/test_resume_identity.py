@@ -177,3 +177,59 @@ def test_out_dir_inside_the_bundle_still_resumes(
     assert cli.invoke(app, args).exit_code == 0
     again = cli.invoke(app, args)
     assert again.exit_code == 0, again.output
+
+
+@pytest.mark.parametrize("flag", ["--out", "--workdir-root"])
+@pytest.mark.parametrize("where", ["equal", "ancestor"])
+def test_out_or_scratch_containing_the_bundle_is_refused(
+    tmp_path: Path, fake_harness: str, flag: str, where: str
+) -> None:
+    """Review follow-up: such a directory is left out of the bundle hash, so
+    every bundle file was skipped and task changes went unnoticed."""
+    bundle = tmp_path / "proj" / "bundle"
+    shutil.copytree(TOY, bundle, ignore=shutil.ignore_patterns("__pycache__"))
+    endpoints = tmp_path / "endpoints.txt"
+    endpoints.write_text("node1:8000\n")
+    paths = {"--out": str(tmp_path / "out"), "--workdir-root": str(tmp_path / "work")}
+    paths[flag] = str(bundle if where == "equal" else bundle.parent)
+    result = cli.invoke(
+        app,
+        [
+            "swarm",
+            "run",
+            "--bundle",
+            str(bundle),
+            "--items",
+            str(bundle / "items.jsonl"),
+            "--endpoints",
+            str(endpoints),
+            "--harness",
+            "openclaude",
+            "--model",
+            "m",
+            "--harness-bin",
+            fake_harness,
+            "--no-preflight",
+            "--limit",
+            "1",
+            "--out",
+            paths["--out"],
+            "--workdir-root",
+            paths["--workdir-root"],
+        ],
+    )
+    assert result.exit_code == 2, result.output
+    assert f"{flag} must not be the bundle directory or contain it" in text(result)
+
+
+def test_bundle_hash_refuses_an_exclusion_that_covers_the_bundle(
+    tmp_path: Path,
+) -> None:
+    from exaforge.swarm.outdir import bundle_sha256
+
+    b = tmp_path / "b"
+    b.mkdir()
+    (b / "task.yaml").write_text("name: t\n")
+    for covering in (b, tmp_path):
+        with pytest.raises(ValueError, match="contains the bundle"):
+            bundle_sha256(b, exclude=[covering])

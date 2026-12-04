@@ -129,9 +129,19 @@ def bundle_sha256(
     """Hash of a task bundle: the relative path and content of every file
     in it (``__pycache__``, ``*.pyc`` and ``.git`` skipped, and any
     *exclude* directory, such as an output directory inside the bundle),
-    plus *extra_files* it uses from elsewhere (a template or schema)."""
+    plus *extra_files* it uses from elsewhere (a template or schema).
+
+    An *exclude* directory that is the bundle or contains it would leave
+    nothing to hash, and is refused with ``ValueError``.
+    """
     root = Path(bundle_dir).resolve()
     skipped = [Path(p).resolve() for p in exclude]
+    for directory in skipped:
+        if root.is_relative_to(directory):
+            raise ValueError(
+                f"cannot hash bundle {root}: the excluded directory {directory} "
+                "is the bundle or contains the bundle"
+            )
     files = []
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.suffix == ".pyc":

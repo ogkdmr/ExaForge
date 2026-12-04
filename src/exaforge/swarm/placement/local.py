@@ -63,6 +63,7 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
         task = load_bundle(job.bundle)
     except (OSError, ValueError, TypeError, ImportError, ValidationError) as exc:
         raise SwarmSetupError(f"Cannot load task bundle {job.bundle}: {exc}") from None
+    check_layout(job, task.bundle_dir)
 
     options = task.manifest.harness_options.get(job.harness, {})
     try:
@@ -143,6 +144,19 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
     )
     job.write_yaml(Path(job.out_dir) / f"job-{runner.run_id}.yaml")
     return runner
+
+
+def check_layout(job: SwarmJob, bundle_dir: Path) -> None:
+    """``--out`` and ``--workdir-root`` may lie inside the bundle (they are
+    then left out of its hash) but must not be the bundle or contain it:
+    the hash would cover no bundle file, so task changes would go unseen."""
+    bundle = Path(bundle_dir).resolve()
+    for flag, value in (("--out", job.out_dir), ("--workdir-root", job.workdir_root)):
+        if value is not None and bundle.is_relative_to(Path(value).resolve()):
+            raise SwarmSetupError(
+                f"{flag} must not be the bundle directory or contain it ({value} vs "
+                f"bundle {bundle}); use a directory outside the bundle, or inside it"
+            )
 
 
 def job_identity(

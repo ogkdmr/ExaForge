@@ -76,7 +76,10 @@ class JsonlReader(BaseReader):
 
         for p in files:
             raw = p.read_text(encoding="utf-8", errors="replace")
-            for line_no, line in enumerate(raw.splitlines(), start=1):
+            # LF only, as JSONL is framed (and as read_by_ids counts lines): a
+            # record's strings may hold U+0085, U+2028 or U+2029 raw, which
+            # str.splitlines() splits at too.  strip() takes a CRLF's CR.
+            for line_no, line in enumerate(raw.split("\n"), start=1):
                 line = line.strip()
                 if not line:
                     continue
@@ -132,7 +135,7 @@ class JsonlReader(BaseReader):
 
         for fpath, line_numbers in by_file.items():
             raw = fpath.read_text(encoding="utf-8", errors="replace")
-            for line_no, line in enumerate(raw.splitlines(), start=1):
+            for line_no, line in enumerate(raw.split("\n"), start=1):  # as indexed
                 if line_no not in line_numbers:
                     continue
                 line = line.strip()

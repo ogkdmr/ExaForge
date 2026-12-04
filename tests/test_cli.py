@@ -64,6 +64,30 @@ class TestMergeCommand:
         lines = merged.read_text().strip().splitlines()
         assert len(lines) == 2
 
+    def test_merge_keeps_unicode_line_breaks_inside_records(
+        self, tmp_dir: Path
+    ) -> None:
+        """Review of #31: JSON allows U+0085, U+2028 and U+2029 raw inside a
+        string, and str.splitlines() split the record there, so merge wrote
+        it out as invalid JSON fragments.  CRLF line ends still work."""
+        shard_dir = tmp_dir / "shards"
+        shard_dir.mkdir()
+        records = [
+            {"id": "a", "response": "one\x85two\u2028three\u2029four"},
+            {"id": "b", "response": "crlf"},
+        ]
+        (shard_dir / "shard_0000.jsonl").write_text(
+            json.dumps(records[0], ensure_ascii=False)
+            + "\n"
+            + json.dumps(records[1])
+            + "\r\n",
+            encoding="utf-8",
+        )
+        result = runner.invoke(app, ["merge", str(shard_dir)])
+        assert result.exit_code == 0, result.output
+        merged = (shard_dir / "merged.jsonl").read_text(encoding="utf-8")
+        assert [json.loads(line) for line in merged.split("\n") if line] == records
+
     def test_merge_with_custom_output(self, tmp_dir: Path) -> None:
         shard_dir = tmp_dir / "shards"
         shard_dir.mkdir()

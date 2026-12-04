@@ -180,6 +180,31 @@ class TestJsonlReader:
         items = JsonlReader(cfg).read()
         assert len(items) == 2
 
+    def test_unicode_line_breaks_inside_records(self, tmp_dir: Path) -> None:
+        """Review of #31: JSON allows U+0085, U+2028 and U+2029 raw inside a
+        string; str.splitlines() split the record there and the pieces were
+        skipped as malformed, without a word.  CRLF line ends still work."""
+        records = [
+            {"id": "a", "text": "one\x85two\u2028three\u2029four"},
+            {"id": "b", "text": "crlf"},
+            {"id": "c", "text": "last"},
+        ]
+        (tmp_dir / "data.jsonl").write_text(
+            json.dumps(records[0], ensure_ascii=False)
+            + "\n"
+            + json.dumps(records[1])
+            + "\r\n"
+            + json.dumps(records[2])
+            + "\n",
+            encoding="utf-8",
+        )
+        reader = JsonlReader(JsonlReaderConfig(input_dir=tmp_dir))
+        assert reader.scan() == ["a", "b", "c"]
+        items = reader.read()
+        assert [i.metadata["original_record"] for i in items] == records
+        assert [i.text for i in items] == [r["text"] for r in records]
+        assert [i.metadata["line_number"] for i in items] == [1, 2, 3]
+
     def test_skips_malformed_json(self, tmp_dir: Path) -> None:
         p = tmp_dir / "bad.jsonl"
         p.write_text('{"id":"ok","text":"valid"}\nnot json\n')

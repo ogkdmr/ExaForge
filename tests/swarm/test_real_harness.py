@@ -40,7 +40,7 @@ import yaml
 from typer.testing import CliRunner
 
 from exaforge.cli import app
-from exaforge.swarm.harness.base import AGENT_CWD
+from exaforge.swarm.harness.base import AGENT_CWD, AgentTask, EndpointRef
 from exaforge.swarm.harness.codex import CodexAdapter
 from exaforge.swarm.harness.hermes import TOOLSET_TOOLS
 from exaforge.swarm.harness.streams import capture_file
@@ -526,6 +526,44 @@ def test_hermes_is_told_its_tool_names(tmp_path: Path, hostile_env: DenyProxy) -
     system = calls[0]["body"]["messages"][0]
     assert system["role"] == "system"
     assert "Bash is your `terminal` tool" in str(system["content"])
+
+
+def test_codex_loads_its_config_from_a_non_bmp_path(
+    tmp_path: Path, hostile_env: DenyProxy
+) -> None:
+    """Review of #31: under workspace-write the agent's HOME goes into
+    config.toml's writable_roots, and Codex reads that file strictly
+    (--strict-config).  With an emoji in the scratch path the config must
+    still load and the run go through.  Run without the swarm, whose sandbox
+    probe stops a workspace-write run where the sandbox cannot work (Aurora):
+    Codex then still loads the config, but every command fails in bwrap."""
+    binary = find_binary("codex")
+    if binary is None:
+        pytest.skip("codex is not installed")
+    workdir = tmp_path / "scratch-\U0001f9ea" / "attempt1"
+    (workdir / AGENT_CWD).mkdir(parents=True)  # as the runner makes it
+    adapter = CodexAdapter(os.path.abspath(binary), sandbox="workspace-write")
+    task = AgentTask("probe-1", "# Probe\nItem: probe-1\nWord: probe\n", ("Bash",))
+    with MockEndpoint() as mock:
+        endpoint = EndpointRef(f"http://127.0.0.1:{mock.port}", MODEL)
+        cmd = adapter.build_command(task, endpoint, workdir)
+        assert cmd.stdin_path is not None
+        with open(cmd.stdin_path, "rb") as stdin:
+            proc = subprocess.run(
+                cmd.argv,
+                env=cmd.env,
+                cwd=workdir / AGENT_CWD,
+                stdin=stdin,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+    assert "\U0001f9ea" in cmd.env["HOME"]
+    assert "Error loading config" not in proc.stderr, proc.stderr[-2000:]
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    result = adapter.parse_result(proc.returncode, proc.stdout, proc.stderr, workdir)
+    assert result.ok and result.meta.get("thread_id"), result
+    assert hostile_env.requests == []
 
 
 def test_hermes_toolsets_are_what_the_adapter_grants(tmp_path: Path) -> None:

@@ -32,6 +32,7 @@ from exaforge.swarm.harness.base import (
     check_env_passthrough,
     harness_env,
 )
+from exaforge.swarm.harness.codex import _toml_str
 from exaforge.swarm.harness.hermes import HERMES_TOOL_NAMES, TOOLSET_TOOLS, TOOLSETS
 from exaforge.swarm.harness.streams import capture_file
 
@@ -378,6 +379,41 @@ class TestCodex:
         # the repository root): 0 bytes of project instructions.
         assert config["project_doc_max_bytes"] == 0
         assert "model_context_window" not in config  # unknown without preflight
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "/scratch/\U0001f9ea/home",
+            "caf\u00e9",
+            'q"b\\c',
+            "t\tn\nr\rb\bf\f",
+            "\x00\x1f\x7f",
+            "\x85\u2028\u2029",
+            "",
+        ],
+    )
+    def test_toml_strings_round_trip(self, value: str) -> None:
+        """Review of #31: the config's strings were written as JSON
+        (json.dumps), whose escape for a character beyond U+FFFF is a UTF-16
+        surrogate pair (\\ud83e\\uddea), which TOML refuses."""
+        assert tomllib.loads(f"k = {_toml_str(value)}")["k"] == value
+
+    def test_toml_refuses_invalid_unicode(self) -> None:
+        with pytest.raises(ValueError, match="not valid Unicode"):
+            _toml_str("/scratch/\udcff")  # a path byte that is not UTF-8
+
+    def test_non_bmp_scratch_path(self, tmp_path: Path) -> None:
+        """Review of #31: a workdir below a directory named with an emoji put
+        an invalid TOML escape into writable_roots, so Codex could not load
+        its config, and every workspace-write attempt failed."""
+        workdir = tmp_path / "scratch-\U0001f9ea" / "attempt"
+        ep = EndpointRef(EP.url, "model-\U0001f9ea")
+        cmd = CodexAdapter().build_command(TASK, ep, workdir)
+        text = (workdir / "codex_home" / "config.toml").read_text(encoding="utf-8")
+        config = tomllib.loads(text)
+        assert "\U0001f9ea" in cmd.env["HOME"]
+        assert config["sandbox_workspace_write"]["writable_roots"] == [cmd.env["HOME"]]
+        assert config["model"] == "model-\U0001f9ea"
 
     def test_context_window_from_preflight(self, tmp_path: Path) -> None:
         ep = EndpointRef(EP.url, "ergo", max_model_len=131072)

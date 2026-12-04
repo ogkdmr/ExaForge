@@ -124,9 +124,42 @@ persistence = "none"
 _MAX_ERRORS = 20  # failure messages kept per attempt
 
 
+#: TOML's short escapes in basic strings.
+_TOML_ESCAPES = {
+    "\b": "\\b",
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+    '"': '\\"',
+    "\\": "\\\\",
+}
+
+
 def _toml_str(value: str) -> str:
-    # JSON string escapes are valid TOML basic-string escapes.
-    return json.dumps(value)
+    """*value* as a TOML basic string, in ASCII: printable ASCII as it is,
+    anything else escaped, as ``\\UXXXXXXXX`` beyond U+FFFF.  JSON's escapes
+    (``json.dumps``) differ there: a UTF-16 surrogate pair such as
+    ``\\ud83e\\uddea`` is no Unicode scalar value, so TOML refuses it, and
+    Codex would not load its config (a scratch path with an emoji in it).
+    ``ValueError`` for a string that is not valid Unicode (a lone surrogate:
+    a path byte that is not UTF-8), which TOML cannot hold at all."""
+    out = []
+    for char in value:
+        code = ord(char)
+        if char in _TOML_ESCAPES:
+            out.append(_TOML_ESCAPES[char])
+        elif 0x20 <= code < 0x7F:
+            out.append(char)
+        elif 0xD800 <= code <= 0xDFFF:
+            raise ValueError(
+                f"{value!r} is not valid Unicode, so it cannot go into config.toml"
+            )
+        elif code <= 0xFFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(f"\\U{code:08x}")
+    return '"' + "".join(out) + '"'
 
 
 class CodexAdapter(HarnessAdapter):

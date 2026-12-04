@@ -26,8 +26,10 @@ What the mock showed, and why the settings are what they are:
   never stdout; Hermes's secret redaction is off, as it would rewrite
   secret-looking text in that message and in tool output.  The exit code is
   0 on success, 1 when the run failed (the error then replaces the answer
-  on stdout).  Token usage, API calls and tool calls are read from the
-  session's row in ``HERMES_HOME/state.db``.
+  on stdout).  Token usage, API calls and tool calls are summed over the
+  attempt's own ``HERMES_HOME/state.db``: every session (after compressing
+  the context Hermes can go on in a child session) plus the auxiliary calls
+  (the compression summary, ...), which only ``session_model_usage`` holds.
 * Hermes also exits 0 when its last turn gave no answer (Ergo once
   answered with reasoning only), when the answer stayed truncated after
   four continuation attempts, when the iteration budget ran out (it then
@@ -499,28 +501,21 @@ class HermesAdapter(HarnessAdapter):
                 + (f": {tail}" if tail else ""),
             )
         meta: dict[str, Any] = {"session_id": session_id}
-        row = _session_row(workdir / "hermes_home" / "state.db", session_id)
-        usage = None
-        num_turns = None
-        if row:
-            usage = TokenUsage(
-                sum(
-                    int(row.get(k) or 0)
-                    for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens")
-                ),
-                int(row.get("output_tokens") or 0),
-            )
-            num_turns = row.get("api_call_count") or None
-            meta["tool_calls"] = row.get("tool_call_count")
-            if row.get("end_reason"):
-                meta["end_reason"] = row["end_reason"]
+        db = workdir / "hermes_home" / "state.db"
+        row = _session_row(db, session_id)
+        if row and row.get("end_reason"):
+            meta["end_reason"] = row["end_reason"]
+        usage, num_turns = None, None
+        totals = _attempt_totals(db)
+        if totals is not None:
+            usage, num_turns, meta["tool_calls"] = totals
         if usage is not None and usage.total == 0:
             usage = None
         # Hermes exits 0 unless the run "failed": also when the last turn
         # gave no answer, the answer stayed truncated after its continuation
         # attempts, or the iteration budget ran out.  Its own records say so.
         problems: list[str] = []
-        last = _last_message(workdir / "hermes_home" / "state.db", session_id)
+        last = _last_message(db, session_id)
         reason = _turn_exit_reason(
             workdir / "hermes_home" / "logs" / "agent.log", session_id
         )
@@ -584,9 +579,10 @@ class HermesAdapter(HarnessAdapter):
         return warnings
 
 
-def _session_row(db: Path, session_id: str | None) -> dict[str, Any] | None:
-    """The ``sessions`` row of *session_id* in Hermes's ``state.db``."""
-    if session_id is None or not db.is_file():
+def _db_rows(db: Path, sql: str, params: tuple = ()) -> list[dict[str, Any]] | None:
+    """The rows of a query on Hermes's ``state.db``; ``None`` if it cannot
+    be read (no database, no such table)."""
+    if not db.is_file():
         return None
     try:
         # Not read-only: Hermes uses WAL mode, and a read-only open fails
@@ -594,36 +590,61 @@ def _session_row(db: Path, session_id: str | None) -> dict[str, Any] | None:
         con = sqlite3.connect(str(db), timeout=5)
         try:
             con.row_factory = sqlite3.Row
-            row = con.execute(
-                "SELECT * FROM sessions WHERE id = ?", (session_id,)
-            ).fetchone()
+            return [dict(row) for row in con.execute(sql, params).fetchall()]
         finally:
             con.close()
     except sqlite3.Error:
         return None
-    return dict(row) if row is not None else None
+
+
+def _session_row(db: Path, session_id: str) -> dict[str, Any] | None:
+    """The ``sessions`` row of *session_id* in Hermes's ``state.db``."""
+    rows = _db_rows(db, "SELECT * FROM sessions WHERE id = ?", (session_id,))
+    return rows[0] if rows else None
 
 
 def _last_message(db: Path, session_id: str) -> dict[str, Any] | None:
     """The session's last saved (active) message in Hermes's ``state.db``:
     ``role``, ``content``, ``finish_reason``, ``tool_calls``; ``None`` if
     there is none to read."""
-    if not db.is_file():
+    rows = _db_rows(
+        db,
+        "SELECT role, content, finish_reason, tool_calls FROM messages"
+        " WHERE session_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
+        (session_id,),
+    )
+    return rows[0] if rows else None
+
+
+#: Input (with cached) and output tokens, summed over a table's rows.
+_TOKENS = (
+    "SUM(IFNULL(input_tokens, 0) + IFNULL(cache_read_tokens, 0)"
+    " + IFNULL(cache_write_tokens, 0)) AS input,"
+    " SUM(IFNULL(output_tokens, 0)) AS output"
+)
+
+
+def _attempt_totals(db: Path) -> tuple[TokenUsage, int | None, int] | None:
+    """Tokens, model calls and tool calls of the whole attempt, from its own
+    ``state.db``: every session (Hermes can go on in a child session when it
+    compresses the context, and -Q names only the last), plus the auxiliary
+    calls (the compression summary, a title, ...), which Hermes records only
+    in ``session_model_usage``; ``None`` if there are no sessions to read."""
+    rows = _db_rows(
+        db,
+        f"SELECT {_TOKENS}, SUM(IFNULL(api_call_count, 0)) AS calls,"
+        " SUM(IFNULL(tool_call_count, 0)) AS tools FROM sessions",
+    )
+    if not rows or rows[0]["calls"] is None:  # SUM over no rows is NULL
         return None
-    try:
-        con = sqlite3.connect(str(db), timeout=5)
-        try:
-            con.row_factory = sqlite3.Row
-            row = con.execute(
-                "SELECT role, content, finish_reason, tool_calls FROM messages"
-                " WHERE session_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
-                (session_id,),
-            ).fetchone()
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return None
-    return dict(row) if row is not None else None
+    main = rows[0]
+    aux = _db_rows(db, f"SELECT {_TOKENS} FROM session_model_usage WHERE task != ''")
+    extra = aux[0] if aux else {}
+    usage = TokenUsage(
+        int(main["input"]) + int(extra.get("input") or 0),
+        int(main["output"]) + int(extra.get("output") or 0),
+    )
+    return usage, int(main["calls"]) or None, int(main["tools"])
 
 
 def _turn_exit_reason(log: Path, session_id: str) -> str | None:

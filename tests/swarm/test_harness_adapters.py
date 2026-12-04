@@ -1188,6 +1188,39 @@ class TestHermesParsing:
         assert result.num_turns == 2 and result.meta["tool_calls"] == 1
         assert result.meta["session_id"] == "s1"
 
+    def test_usage_counts_every_model_call(self, tmp_path: Path) -> None:
+        """When Hermes compresses the context it can go on in a child session
+        (parent_session_id: the old one), and -Q names only the last one.
+        Its auxiliary calls (the compression summary, a title, ...) are only
+        in session_model_usage.  The attempt's budget counts all of them."""
+        db = tmp_path / "hermes_home" / "state.db"
+        _hermes_db(db, final=('{"a": 1}', "stop"))  # s1: 150 in, 20 out, 2 calls
+        con = sqlite3.connect(db)
+        con.execute(  # the parent, ended by the compression
+            "INSERT INTO sessions VALUES ('s0', 5000, 800, 1000, 0, 7, 4, 'compressed')"
+        )
+        con.execute(
+            "CREATE TABLE session_model_usage (session_id TEXT, model TEXT, task TEXT,"
+            " input_tokens INT, output_tokens INT, cache_read_tokens INT,"
+            " cache_write_tokens INT, api_call_count INT)"
+        )
+        con.executemany(
+            "INSERT INTO session_model_usage VALUES (?, 'ergo', ?, ?, ?, 0, 0, 1)",
+            [
+                ("s0", "", 6000, 800),  # the main loop, also in its sessions row
+                ("s0", "compression", 3000, 400),
+                ("s1", "title_generation", 200, 10),
+            ],
+        )
+        con.commit()
+        con.close()
+        result = HermesAdapter().parse_result(0, "", "session_id: s1\n", tmp_path)
+        assert result.ok and result.usage is not None
+        assert result.usage.input_tokens == 150 + 6000 + 3000 + 200
+        assert result.usage.output_tokens == 20 + 800 + 400 + 10
+        assert result.num_turns == 2 + 7 and result.meta["tool_calls"] == 1 + 4
+        assert "end_reason" not in result.meta  # the last session's (it has none)
+
     def test_no_final_answer_fails(self, tmp_path: Path) -> None:
         """Hermes exits 0 when the last turn gave no answer (Ergo: only
         reasoning, shown as a box on stdout): a failure, retried."""

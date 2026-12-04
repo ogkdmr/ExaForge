@@ -725,6 +725,18 @@ class TestPiParsing:
         assert result.num_turns == 2
         assert result.meta["tool_calls"] == 1 and result.meta["session_id"] == "s1"
 
+    def test_thinking_only_answer_fails(self, tmp_path: Path) -> None:
+        """A last message with only thinking and stopReason "stop" carries no
+        answer: a failed attempt, which the runner retries (an answer the
+        task rejected would be final)."""
+        thinking = _pi_message(
+            content=[{"type": "thinking", "thinking": "The tool is bash..."}]
+        )
+        out = _pi_events(thinking, SETTLED)
+        result = PiAdapter().parse_result(0, out, "", tmp_path)
+        assert not result.ok and not result.malformed and result.answer is None
+        assert "no final answer" in result.error
+
     def test_failed_run_exits_zero(self, tmp_path: Path) -> None:
         """Pi's JSON mode exits 0 although every call failed (seen with a
         refused connection): only the events say so."""

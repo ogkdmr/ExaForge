@@ -22,6 +22,8 @@ What the mock showed, and why the flags are what they are:
 * Piped stdin becomes the prompt; ``--mode json`` prints JSONL events
   (``message_end`` per message with ``usage`` and ``stopReason``,
   ``tool_execution_end``, ``agent_settled``).
+* A last assistant message without text (only thinking blocks) is a
+  failed attempt, which the runner retries.
 * **JSON mode exits 0 even when every model call failed** (connection
   refused, three retries): the failure is only in the events (an assistant
   message with ``stopReason: "error"`` and ``errorMessage``,
@@ -259,6 +261,10 @@ class PiAdapter(HarnessAdapter):
                 errors.insert(
                     0, "stopped at the output token limit (stopReason=length)"
                 )
+        if answer is None and not errors:
+            # Thinking only, or no assistant message at all: retried, not
+            # handed to the task as a missing answer (which would be final).
+            errors.append("Pi returned no final answer")
         if not settled and not errors:
             errors.append("the run ended without agent_settled")
         ok = returncode == 0 and not errors

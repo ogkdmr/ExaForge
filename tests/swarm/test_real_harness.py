@@ -22,8 +22,10 @@ loopback, so a CLI that ignores the proxy variables is caught too (any
 loopback port passes, and ``sendto()`` without ``connect()`` is not
 traced); that inherited tokens never reach the endpoint; and that the
 agent's shell commands get the agent's environment (a passed-through
-variable, the same ``PATH``, no library paths from a login profile).  It
-does not check the real model or vLLM.
+variable, the same ``PATH``, no library paths from a login profile).  For
+Codex it also starts 32 agents at once under a per-agent thread budget,
+which all must pass (issue #29).  It does not check the real model or
+vLLM.
 """
 
 from __future__ import annotations
@@ -31,8 +33,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import resource
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -109,6 +113,7 @@ def swarm_run(
     port: int,
     timeout: float = 120,
     workdir_root: Path | None = None,
+    k: int = 4,
     extra: tuple[str, ...] = (),
 ):
     endpoints = tmp_path / "aegis_endpoints.txt"
@@ -129,9 +134,9 @@ def swarm_run(
             "--harness-bin",
             binary,
             "-k",
-            "4",
+            str(k),
             "--limit",
-            "4",
+            str(k),
             "--timeout",
             str(timeout),
             "--out",
@@ -200,6 +205,94 @@ def test_real_harness_runs_the_toy_task(
     assert not any(SECRET in str(r["headers"]) for r in requests)
     assert hostile_env.requests == []  # no request went to the proxy
     assert marked_processes(results[0]["run_id"]) == []
+
+
+def user_threads() -> int:
+    """This user's threads on this host: what ``RLIMIT_NPROC`` counts."""
+    uid, count = os.getuid(), 0
+    for entry in os.scandir("/proc"):
+        try:
+            if entry.name.isdigit() and entry.stat().st_uid == uid:
+                count += len(os.listdir(f"/proc/{entry.name}/task"))
+        except OSError:  # gone meanwhile
+            continue
+    return count
+
+
+#: Codex agents started at once, as in node job 9159761 (-k 32), and the
+#: threads each may have on top of this user's others.  A Codex agent with
+#: the adapter's 4 Tokio workers has about 20; with Codex's default of one
+#: per CPU it has the CPU count plus about 17 (121 on a 104-CPU login node,
+#: 225 on a 208-thread compute node).
+MANY_AGENTS = 32
+THREADS_PER_AGENT = 60
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="needs Linux")
+def test_codex_agents_started_at_once_all_pass(
+    tmp_path: Path, hostile_env: DenyProxy
+) -> None:
+    """Issue #29: on a 208-thread node, the first 32 Codex agents of a swarm,
+    started at once, all failed their first attempt, because the node
+    refused threads: 17 aborted within 2 s (notify's `SendError` panic,
+    then a panic in a destructor, exit -6), 15 hung for 300 s without
+    printing an event.  Each agent here may have THREADS_PER_AGENT threads
+    (``RLIMIT_NPROC`` set to this user's threads plus that budget), which
+    Codex's one Tokio worker per CPU exceeds on any node with more than about
+    40 CPUs, so before the fix this fails on Aurora's login nodes (104 CPUs)
+    too.  Every agent must pass on its first attempt.  The limit counts all
+    of this user's threads, so other processes of the user that start
+    threads during the run take from the budget (about 1,200 to spare)."""
+    binary = find_binary("codex")
+    if binary is None:
+        pytest.skip("codex is not installed")
+    bundle = tmp_path / "toy"
+    shutil.copytree(TOY, bundle)
+    manifest = yaml.safe_load((bundle / "task.yaml").read_text())
+    manifest["harness_options"] = harness_options("codex", binary)
+    manifest["agent"]["max_retries"] = 0  # a first attempt must pass
+    (bundle / "task.yaml").write_text(yaml.safe_dump(manifest))
+    items = tmp_path / "items.jsonl"
+    items.write_text(
+        "".join(
+            json.dumps({"id": f"toy-{n:03d}", "word": f"word{n}"}) + "\n"
+            for n in range(MANY_AGENTS)
+        )
+    )
+    # Only the agents get the limit: their executable is a wrapper that sets
+    # it, then runs Codex.
+    hard = resource.getrlimit(resource.RLIMIT_NPROC)[1]
+    limit = user_threads() + MANY_AGENTS * THREADS_PER_AGENT
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    limited = tmp_path / "codex-thread-limited"
+    limited.write_text(
+        f"#!{sys.executable}\n"
+        "import os, resource, sys\n"
+        f"resource.setrlimit(resource.RLIMIT_NPROC, ({limit}, {limit}))\n"
+        f"os.execv({binary!r}, [{binary!r}, *sys.argv[1:]])\n"
+    )
+    limited.chmod(0o755)
+    with MockEndpoint() as mock:
+        result = swarm_run(
+            tmp_path,
+            bundle,
+            items,
+            "codex",
+            str(limited),
+            mock.port,
+            timeout=60,
+            k=MANY_AGENTS,
+        )
+    assert result.exit_code == 0, result.output
+    out = tmp_path / "out"
+    failed = [  # the start of stderr has the first panic, if any
+        (r["id"], r["status"], (r.get("stderr_head", "") + r["stderr_tail"])[:600])
+        for r in read_jsonl(out / "quarantine.jsonl")
+    ]
+    assert failed == []
+    assert len(read_jsonl(out / "results.jsonl")) == MANY_AGENTS
+    assert hostile_env.requests == []
 
 
 # Only the declared {id} and {word} are substituted; the shell's ${...} stays.

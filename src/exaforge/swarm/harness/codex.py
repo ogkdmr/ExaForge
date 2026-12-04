@@ -31,6 +31,18 @@ workdir, holding a generated ``config.toml``:
   feedback, history file, or the startup plugin sync (which otherwise
   contacts api.github.com and chatgpt.com).
 
+Its environment sets ``TOKIO_WORKER_THREADS`` (:data:`WORKER_THREADS`, the
+``worker_threads`` option).  Codex builds a Tokio runtime with one worker
+thread per CPU, each with a 16 MiB stack, all at start-up: about 225
+threads per agent on a 208-thread Aurora node, so 32 agents need over
+7,000.  Where the node refuses that many (issue #29), Codex 0.173 crashes
+or hangs before its first event: notify 8.2 ignores a failed thread spawn
+and then panics twice (a ``SendError`` unwrap, then "panic in a destructor
+during cleanup", exit -6), and Tokio leaves work it found no thread for
+queued behind threads that never finish (its workers).  An agent is
+I/O-bound; with 4 workers it has about 20 threads.  Commands the agent
+runs inherit the variable, which caps any Tokio program among them too.
+
 Then::
 
     <prompt on stdin> | codex exec --json --skip-git-repo-check --strict-config \\
@@ -85,6 +97,10 @@ SCHEMA_FILE = "output_schema.json"
 
 SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
 UNSANDBOXED = "danger-full-access"
+
+#: Tokio worker threads per agent by default (Codex's own default is one
+#: per CPU; see the module docstring).
+WORKER_THREADS = 4
 
 #: Printed by the sandbox probe; its absence means the sandbox failed.
 _PROBE_MARK = "exaforge-codex-sandbox-ok"
@@ -182,6 +198,7 @@ class CodexAdapter(HarnessAdapter):
         wire_api: str = "responses",
         api_key: str = DUMMY_API_KEY,
         extra_args: Sequence[str] = (),
+        worker_threads: int | None = WORKER_THREADS,
     ) -> None:
         if sandbox not in SANDBOX_MODES:
             raise ValueError(f"sandbox must be one of {SANDBOX_MODES}, got {sandbox!r}")
@@ -189,9 +206,18 @@ class CodexAdapter(HarnessAdapter):
             raise ValueError(
                 f"wire_api: Codex 0.173 supports only 'responses', got {wire_api!r}"
             )
+        if worker_threads is not None and (
+            type(worker_threads) is not int or worker_threads < 1
+        ):
+            raise ValueError(
+                "worker_threads must be a whole number >= 1, or null for Codex's "
+                f"default of one per CPU; got {worker_threads!r}"
+            )
         super().__init__(binary, api_key=api_key, extra_args=extra_args)
         self.sandbox = sandbox
         self.network_access = network_access
+        #: ``TOKIO_WORKER_THREADS`` for every agent; ``None`` leaves it unset.
+        self.worker_threads = worker_threads
 
     def render_config(self, endpoint: EndpointRef, *, home: Path) -> str:
         """The per-agent ``config.toml``; *home* is the agent's ``HOME``, which
@@ -234,6 +260,8 @@ class CodexAdapter(HarnessAdapter):
         )
         env["CODEX_HOME"] = str(codex_home)
         env[KEY_ENV] = self.api_key
+        if self.worker_threads is not None:
+            env["TOKIO_WORKER_THREADS"] = str(self.worker_threads)
         argv = [
             self.binary,
             "exec",
@@ -337,6 +365,18 @@ class CodexAdapter(HarnessAdapter):
             meta=meta,
         )
 
+    def thread_env(self) -> dict[str, str]:
+        """``TOKIO_WORKER_THREADS`` for every Codex process the adapter starts:
+        the agents, and the ``--version`` and sandbox checks, which would
+        otherwise each need a full runtime's threads (one per CPU) on a node
+        that capped agents still fit (#29)."""
+        if self.worker_threads is None:
+            return {}
+        return {"TOKIO_WORKER_THREADS": str(self.worker_threads)}
+
+    def version_env(self) -> dict[str, str]:
+        return self.thread_env()
+
     def healthcheck(self, timeout: float = 30.0) -> HealthReport:
         """``codex --version``, then one command through the configured
         sandbox: a sandbox that cannot start fails every command while
@@ -384,7 +424,8 @@ class CodexAdapter(HarnessAdapter):
                     text=True,
                     timeout=timeout,
                     cwd=tmp,
-                    env={**harness_env(), "HOME": str(home), "CODEX_HOME": tmp},
+                    env={**harness_env(), "HOME": str(home), "CODEX_HOME": tmp,
+                         **self.thread_env()},
                     stdin=subprocess.DEVNULL,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:

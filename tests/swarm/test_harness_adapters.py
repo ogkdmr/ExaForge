@@ -433,12 +433,64 @@ class TestCodex:
         assert cmd.stdin_path is not None and cmd.stdin_path.read_text() == TASK.prompt
         assert not any(k.startswith("OPENAI_") for k in cmd.env)
         assert cmd.env["HOME"] == str(tmp_path / "home")
-        assert (
-            inherited_keys(cmd.env, {"HOME", "CODEX_HOME", "EXAFORGE_SWARM_API_KEY"})
-            == set()
-        )
+        adapter_keys = {
+            "HOME",
+            "CODEX_HOME",
+            "EXAFORGE_SWARM_API_KEY",
+            "TOKIO_WORKER_THREADS",
+        }
+        assert inherited_keys(cmd.env, adapter_keys) == set()
         assert_no_secret_leaks(cmd.env)
         assert_proxy_exempt(cmd.env)
+
+    def test_worker_threads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Issue #29: Codex starts one Tokio worker per CPU (225 threads per
+        agent on a 208-thread node), so 32 agents at once ran out of
+        threads and crashed or hung. The adapter caps the workers."""
+
+        def workers(adapter: CodexAdapter, task: AgentTask = TASK) -> str | None:
+            return adapter.build_command(task, EP, tmp_path).env.get(
+                "TOKIO_WORKER_THREADS"
+            )
+
+        assert workers(CodexAdapter()) == "4"
+        assert workers(get_harness("codex", worker_threads=16)) == "16"
+        # null: Codex's default (one per CPU), or a passed-through value;
+        # otherwise the adapter's value wins over a passed-through one.
+        monkeypatch.setenv("TOKIO_WORKER_THREADS", "7")
+        passing = AgentTask("i", "p", env_passthrough=("TOKIO_WORKER_THREADS",))
+        unset = get_harness("codex", worker_threads=None)
+        assert workers(unset) is None
+        assert workers(unset, passing) == "7"
+        assert workers(CodexAdapter(), passing) == "4"
+        for bad in (0, -1, "4", 2.0, True):
+            with pytest.raises(ValueError, match="worker_threads"):
+                CodexAdapter(worker_threads=bad)  # type: ignore[arg-type]
+
+    def test_checks_run_with_the_thread_cap_too(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The --version and sandbox checks start Codex runtimes as well: left
+        uncapped they need one thread per CPU each, and can fail on a busy node
+        where capped agents still fit (review of #32)."""
+        seen: list[dict[str, str]] = []
+
+        def fake_run(cmd, **kw):  # type: ignore[no-untyped-def]
+            seen.append(kw["env"])
+            out = "codex-cli 0.173.0" if "--version" in cmd else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        adapter = CodexAdapter("/bin/true", sandbox="workspace-write")
+        adapter.healthcheck()
+        assert len(seen) == 2  # --version, then the sandbox probe
+        assert all(env.get("TOKIO_WORKER_THREADS") == "4" for env in seen)
+        seen.clear()
+        get_harness("codex", binary="/bin/true", worker_threads=None,
+                    sandbox="workspace-write").healthcheck()
+        assert seen and all("TOKIO_WORKER_THREADS" not in env for env in seen)
 
     def test_schema_file_and_danger_mode(self, tmp_path: Path) -> None:
         task = AgentTask("i", "p", (), {"type": "object"})

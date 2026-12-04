@@ -30,6 +30,8 @@ for Hermes, ``reasoning_only`` (a reasoning box on stdout, no final answer).
 in the working directory.  With ``FAKE_NOISE=<bytes>`` it first writes
 that much junk to stdout; Codex- and Pi-style, ``FAKE_EARLY_USAGE=<n>``
 and ``FAKE_EARLY_FAILURE=1`` print a usage or failure event before it.
+With ``FAKE_STDERR=<bytes>`` it first writes that much to stderr, starting
+with a ``fake harness: first panic`` line (as a crash's first message).
 
 The answer: for a prompt with ``Item: X`` and ``Word: Y`` lines (the toy
 example) the correct toy JSON; for ``ECHO=<w>`` the JSON ``{"echo": "<w>"}``.
@@ -316,6 +318,12 @@ def main():
     elif "FAKE_EARLY_FAILURE=1" in prompt and style == "pi":
         failed = {"type": "auto_retry_end", "success": False, "finalError": "early"}
         print_json(failed)
+    chatter = int((re.search(r"FAKE_STDERR=(\d+)", prompt) or [None, "0"])[1])
+    if chatter:  # a first message, then a backtrace's worth of lines
+        first = "fake harness: first panic\n"
+        line = "  backtrace frame\n"
+        sys.stderr.write(first + line * ((chatter - len(first)) // len(line) + 1))
+        sys.stderr.flush()
     noise = int((re.search(r"FAKE_NOISE=(\d+)", prompt) or [None, "0"])[1])
     if noise:  # a chatty agent: this many bytes of stdout before the result
         line = "noise from a chatty agent\n"

@@ -37,6 +37,7 @@ from exaforge.swarm.runner import (
     jsonl_line,
     load_done_ids,
     read_items,
+    stderr_ends,
 )
 from exaforge.swarm.scheduler import KVCapacity, Scheduler, SwarmEndpoint
 from exaforge.swarm.task import load_bundle
@@ -285,7 +286,64 @@ async def test_flaky_harness_succeeds_on_retry(
     assert quarantine == []
     assert record["status"] == "ok" and record["attempts"] == 2
     assert [a["status"] for a in record["attempt_log"]] == ["failed", "ok"]
-    assert record["attempt_log"][0]["returncode"] == 4
+    failed, ok = record["attempt_log"]
+    assert failed["returncode"] == 4
+    # The crash a retry got past stays on record (issue #29), the success
+    # carries no stderr.
+    assert failed["stderr_head"] == ""
+    assert failed["stderr_tail"] == "fake harness: first call fails\n"
+    assert failed["stderr_bytes"] == len(failed["stderr_tail"])
+    assert not [key for key in ok if key.startswith("stderr")]
+
+
+async def test_stderr_head_and_tail_are_kept(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    """Issue #29: a crashing Codex wrote its first panic's message first and
+    a second panic's backtrace last, and only the tail was kept. Each failed
+    attempt keeps its stderr's first and last 4 KiB in ``attempt_log``, and
+    a quarantine record the last attempt's first and last 16 KiB, with the
+    size."""
+    runner = make_runner(
+        tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), max_retries=1
+    )
+    await runner.run([echo_item("x", mode="crash", extra="FAKE_STDERR=100000")])
+    _, (record,) = outputs(runner)
+    assert record["stderr_bytes"] > 100_000
+    attempts = record["attempt_log"]
+    assert len(attempts) == 2
+    for kept, limit in [(record, 16 << 10), *((a, 4 << 10) for a in attempts)]:
+        assert kept["stderr_head"].startswith("fake harness: first panic\n")
+        assert kept["stderr_tail"].endswith("\nfake harness: simulated crash\n")
+        assert len(kept["stderr_head"]) == len(kept["stderr_tail"]) == limit
+        assert kept["stderr_bytes"] == record["stderr_bytes"]
+
+
+def test_stderr_ends(tmp_path: Path) -> None:
+    """Head and tail never overlap: together they are the whole file unless
+    it is longer than both."""
+    path = tmp_path / "stderr.txt"
+    assert stderr_ends(path, 4) == {
+        "stderr_head": "",
+        "stderr_tail": "",
+        "stderr_bytes": 0,
+    }
+    for text, head, tail in [
+        ("abc", "", "abc"),
+        ("abcd", "", "abcd"),
+        ("abcdef", "ab", "cdef"),
+        ("abcdefgh", "abcd", "efgh"),
+        ("abcdefghij", "abcd", "ghij"),  # "ef" is left out
+    ]:
+        path.write_text(text)
+        assert stderr_ends(path, 4) == {
+            "stderr_head": head,
+            "stderr_tail": tail,
+            "stderr_bytes": len(text),
+        }
+    path.write_bytes("é".encode() * 3)  # a cut inside a character is replaced
+    ends = stderr_ends(path, 3)
+    assert ends["stderr_head"] == "é\ufffd" and ends["stderr_tail"] == "\ufffdé"
 
 
 @pytest.mark.parametrize(

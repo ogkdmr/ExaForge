@@ -388,8 +388,16 @@ class TestCodex:
     def test_bad_options(self) -> None:
         with pytest.raises(ValueError):
             CodexAdapter(sandbox="yolo")
-        with pytest.raises(TypeError, match="harness_options"):
-            get_harness("codex", wire_api="chat")  # Codex 0.173 has only responses
+
+    def test_wire_api_option(self, tmp_path: Path) -> None:
+        """Manifests written for the earlier adapter may say
+        `wire_api: responses`; Codex 0.173 accepts no other value."""
+        adapter = get_harness("codex", wire_api="responses")
+        adapter.build_command(TASK, EP, tmp_path)
+        config = tomllib.loads((tmp_path / "codex_home" / "config.toml").read_text())
+        assert config["model_providers"]["exaforge"]["wire_api"] == "responses"
+        with pytest.raises(ValueError, match="only 'responses'"):
+            CodexAdapter(wire_api="chat")
 
     def test_tools_not_applied_warning(self) -> None:
         assert CodexAdapter().check_tools([]) == []

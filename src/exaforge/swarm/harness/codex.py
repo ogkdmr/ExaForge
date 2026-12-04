@@ -9,7 +9,8 @@ Each agent gets an empty ``HOME`` and its own ``CODEX_HOME`` inside its
 workdir, holding a generated ``config.toml``:
 
 * a custom model provider: ``base_url = http://<ep>/v1``,
-  ``wire_api = "responses"`` (the only wire API Codex 0.173 accepts) and a
+  ``wire_api = "responses"`` (the only wire API Codex 0.173 accepts; the
+  ``wire_api`` option takes only that value) and a
   dummy key read from :data:`KEY_ENV`;
 * ``approval_policy = "never"`` (nothing waits for a person) and a
   configurable sandbox, ``workspace-write`` with network on by default;
@@ -138,11 +139,16 @@ class CodexAdapter(HarnessAdapter):
         *,
         sandbox: str = "workspace-write",
         network_access: bool = True,
+        wire_api: str = "responses",
         api_key: str = DUMMY_API_KEY,
         extra_args: Sequence[str] = (),
     ) -> None:
         if sandbox not in SANDBOX_MODES:
             raise ValueError(f"sandbox must be one of {SANDBOX_MODES}, got {sandbox!r}")
+        if wire_api != "responses":  # kept so existing manifests still load
+            raise ValueError(
+                f"wire_api: Codex 0.173 supports only 'responses', got {wire_api!r}"
+            )
         super().__init__(binary, api_key=api_key, extra_args=extra_args)
         self.sandbox = sandbox
         self.network_access = network_access

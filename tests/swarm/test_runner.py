@@ -675,3 +675,30 @@ async def test_relative_workdir_root_is_resolved(
     for flag in ("--output-last-message", "--output-schema"):
         if flag in seen["argv"]:
             assert os.path.isabs(seen["argv"][seen["argv"].index(flag) + 1])
+
+
+def test_item_keys_of_colliding_ids_differ() -> None:
+    """Review follow-up: these IDs share their 48-character prefix and the
+    first 32 bits of their SHA-1, so the old key gave them one workdir and
+    one process marker."""
+    import hashlib
+
+    a, b = "x" * 48 + "7376", "x" * 48 + "74403"
+    assert item_key(a) != item_key(b)
+    assert item_key(a).endswith(hashlib.sha256(a.encode()).hexdigest())
+
+
+async def test_colliding_ids_get_separate_workdirs(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    a, b = "x" * 48 + "7376", "x" * 48 + "74403"
+    runner = make_runner(
+        tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), keep_workdirs=True
+    )
+    await runner.run(
+        [echo_item(a, mode="sleep", sleep=0.3), echo_item(b, mode="sleep", sleep=0.3)]
+    )
+    results, quarantine = outputs(runner)
+    assert quarantine == [] and len(results) == 2
+    workdirs = {r["attempt_log"][0]["workdir"] for r in results}
+    assert len(workdirs) == 2

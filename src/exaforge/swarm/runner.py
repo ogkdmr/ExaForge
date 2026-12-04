@@ -146,9 +146,11 @@ def load_done_ids(path: Path) -> set[str]:
 
 
 def item_key(item_id: str) -> str:
-    """Filesystem- and env-safe, collision-free name for an item ID."""
+    """Filesystem- and env-safe name for an item ID: a readable prefix plus
+    the ID's full SHA-256, so distinct IDs never share a workdir or a
+    process marker (a short digest of a truncated ID could)."""
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", item_id)[:48]
-    return f"{safe}-{hashlib.sha1(item_id.encode()).hexdigest()[:8]}"
+    return f"{safe}-{hashlib.sha256(item_id.encode()).hexdigest()}"
 
 
 def new_run_id() -> str:

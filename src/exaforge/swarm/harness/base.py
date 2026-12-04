@@ -55,12 +55,15 @@ ALLOWED_ENV: frozenset[str] = frozenset(
 ALLOWED_ENV_PREFIXES: tuple[str, ...] = ("LC_",)
 
 #: Set only by adapters and the runner, never inherited or passed through
-#: (``CLAUDE`` covers ``CLAUDECODE``, ``CLAUDE_CODE_*``, ``CLAUDE_CONFIG_DIR``).
+#: (``CLAUDE`` covers ``CLAUDECODE``, ``CLAUDE_CODE_*``, ``CLAUDE_CONFIG_DIR``;
+#: ``PI_`` and ``HERMES_`` are where those CLIs look for their config).
 RESERVED_ENV_PREFIXES: tuple[str, ...] = (
     "OPENAI_",
     "ANTHROPIC_",
     "CLAUDE",
     "CODEX_",
+    "PI_",
+    "HERMES_",
     "EXAFORGE_SWARM_",
 )
 RESERVED_ENV: frozenset[str] = frozenset({"HOME"})
@@ -102,11 +105,13 @@ class AgentTask:
 
 @dataclass(frozen=True)
 class EndpointRef:
-    """The endpoint an agent talks to: base URL without ``/v1``, and the
-    served model name (vLLM ``--served-model-name``)."""
+    """The endpoint an agent talks to: base URL without ``/v1``, the served
+    model name (vLLM ``--served-model-name``) and, when preflight read it
+    from ``GET /v1/models``, the model's ``max_model_len``."""
 
     url: str
     model: str
+    max_model_len: int | None = None
 
     @property
     def host(self) -> str:
@@ -242,6 +247,10 @@ class HarnessAdapter(ABC):
         """
         return None
 
+    def version_env(self) -> dict[str, str]:
+        """Extra variables for the ``--version`` check (default: none)."""
+        return {}
+
     def healthcheck(self, timeout: float = 30.0) -> HealthReport:
         """Check that the binary exists and answers ``--version``."""
         path = shutil.which(self.binary)
@@ -262,7 +271,7 @@ class HarnessAdapter(ABC):
                     capture_output=True,
                     text=True,
                     timeout=timeout,
-                    env={**harness_env(), "HOME": home},
+                    env={**harness_env(), "HOME": home, **self.version_env()},
                     stdin=subprocess.DEVNULL,
                 )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -362,7 +371,7 @@ def check_env_passthrough(names: Sequence[str]) -> list[str]:
 
     Raises ``ValueError`` for a malformed name or one an adapter sets
     itself (``HOME``, ``OPENAI_*``, ``ANTHROPIC_*``, ``CLAUDE*``,
-    ``CODEX_*``, ``EXAFORGE_SWARM_*``).
+    ``CODEX_*``, ``PI_*``, ``HERMES_*``, ``EXAFORGE_SWARM_*``).
     """
     for name in names:
         if not _ENV_NAME.fullmatch(name):

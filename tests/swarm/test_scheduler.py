@@ -402,6 +402,18 @@ VLLM_MODELS = {
 }
 
 
+def test_ref_carries_max_model_len() -> None:
+    """Adapters size their CLI's context window from what preflight read."""
+    ep = SwarmEndpoint(url="http://node1:8000", model="ergo")
+    assert ep.ref.max_model_len is None
+    ep.max_model_len = 131072  # as preflight sets it from GET /v1/models
+    assert (ep.ref.url, ep.ref.model, ep.ref.max_model_len) == (
+        "http://node1:8000",
+        "ergo",
+        131072,
+    )
+
+
 def test_parse_models() -> None:
     assert parse_models(VLLM_MODELS) == {"ergo": 131072, "ergo-lora": None}
     assert parse_models({"data": [{"id": "m"}]}) == {"m": None}  # not vLLM

@@ -142,6 +142,8 @@ class TestEnvHelpers:
             "CLAUDE_CONFIG_DIR",
             "CLAUDECODE",
             "CODEX_HOME",
+            "PI_CODING_AGENT_DIR",
+            "HERMES_HOME",
             "EXAFORGE_SWARM_AGENT",
         ],
     )

@@ -222,7 +222,7 @@ class SwarmEndpoint:
 
     @property
     def ref(self) -> EndpointRef:
-        return EndpointRef(self.url, self.model)
+        return EndpointRef(self.url, self.model, self.max_model_len)
 
 
 @dataclass(eq=False)

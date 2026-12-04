@@ -39,8 +39,10 @@ What the mock showed, and why the flags are what they are:
 * Pi has no permission prompts: every allowlisted tool call runs.  Tool
   names are lower case and **an unknown name is dropped silently** (with
   ``--tools Bash`` the model got no tools at all), so Claude-style names
-  in ``agent.tools`` are mapped (:data:`TOOL_NAMES`) and anything else is
-  warned about.  No tools means ``--no-tools``.
+  in ``agent.tools`` are mapped (:data:`TOOL_NAMES`).  Anything but an
+  exact tool name is refused: Pi would also read ``+name``/``-name`` as
+  changes to its default tools and ``*`` as a pattern.  No tools means
+  ``--no-tools``.
 * ``--offline`` stops the startup version check and model-catalog refresh;
   the ``--no-*`` flags keep extensions, skills, prompt templates, themes,
   AGENTS.md/CLAUDE.md and MCP servers out; ``--no-approve`` ignores
@@ -108,7 +110,20 @@ _ISOLATION_FLAGS = (
 
 
 def pi_tools(tools: Sequence[str]) -> list[str]:
-    """``agent.tools`` in Pi's names, de-duplicated, order kept."""
+    """``agent.tools`` in Pi's names, de-duplicated, order kept.
+
+    ``ValueError`` for anything but an exact name of a Pi tool or a
+    Claude-style name for one: Pi reads ``+name``/``-name`` entries as
+    changes to its default tools (read, bash, edit, write), ``*`` as a
+    pattern, and splits on commas, so such an entry could enable more than
+    it names (and Pi drops a name it does not know)."""
+    unknown = [t for t in tools if t not in TOOL_NAMES and t not in BUILTIN_TOOLS]
+    if unknown:
+        raise ValueError(
+            f"pi: agent.tools {unknown!r} are not exact tool names it knows; use "
+            f"Pi's tools {sorted(BUILTIN_TOOLS)} or the Claude-style names "
+            f"{sorted(TOOL_NAMES)}"
+        )
     return list(dict.fromkeys(TOOL_NAMES.get(t, t) for t in tools))
 
 
@@ -327,12 +342,5 @@ class PiAdapter(HarnessAdapter):
         return None
 
     def check_tools(self, tools: Sequence[str]) -> list[str]:
-        unknown = sorted(set(pi_tools(tools)) - BUILTIN_TOOLS)
-        if not unknown:
-            return []
-        return [
-            f"pi has no built-in tools named {unknown} (its tools are "
-            f"{sorted(BUILTIN_TOOLS)}; Claude-style names {sorted(TOOL_NAMES)} are "
-            "mapped). Pi silently drops unknown names, so agents will run without "
-            "them unless an extension provides them."
-        ]
+        pi_tools(tools)  # refuses anything but exact names, before any agent
+        return []

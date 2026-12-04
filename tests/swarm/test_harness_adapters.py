@@ -706,8 +706,20 @@ class TestPi:
         argv = PiAdapter().build_command(task, EP, tmp_path).argv
         assert argv[argv.index("--tools") + 1] == "read,find,bash"
         assert PiAdapter().check_tools(["Bash", "Glob", "write"]) == []
-        (warning,) = PiAdapter().check_tools(["Bash", "WebFetch"])
-        assert "WebFetch" in warning and "drops unknown names" in warning
+
+    @pytest.mark.parametrize(
+        "name", ["+read", "-bash", "*", "b*", "", " ", "read,bash", "Read ", "WebFetch"]
+    )
+    def test_only_exact_tool_names_pass(self, tmp_path: Path, name: str) -> None:
+        """Pi reads `+name`/`-name` entries as changes to its default tools
+        (read, bash, edit, write), `*` as a pattern, and splits on commas;
+        it drops a name it does not know.  Only an exact name of one of its
+        tools (or a Claude-style name for one) may pass."""
+        with pytest.raises(ValueError, match="not exact tool names"):
+            PiAdapter().check_tools(["read", name])
+        task = AgentTask("i", "p", ("read", "Teleport"))
+        with pytest.raises(ValueError, match="not exact tool names"):
+            PiAdapter().build_command(task, EP, tmp_path)
 
 
 def _pi_events(*events: dict) -> str:

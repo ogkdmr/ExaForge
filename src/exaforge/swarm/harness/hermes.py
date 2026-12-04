@@ -75,6 +75,9 @@ What the mock showed, and why the settings are what they are:
   starts background commands with ``$SHELL`` instead whenever that is an
   sh-like shell (``sh``, ``dash``, ``zsh``, ...), which would not read that
   file, so ``SHELL`` is always bash, even when a task passes it through.
+  The snapshot (``hermes-snap-*.sh``, the agent's environment) is written
+  to ``$TMPDIR`` and removed only when Hermes exits cleanly, so ``TMPDIR``
+  is the workdir's ``tmp``, deleted with the workdir after every attempt.
 """
 
 from __future__ import annotations
@@ -426,6 +429,12 @@ class HermesAdapter(HarnessAdapter):
         # The bash Hermes runs foreground commands with; only bash reads the
         # profile below, and Hermes starts background ones with $SHELL.
         env["SHELL"] = shutil.which("bash", path=env.get("PATH")) or "/bin/bash"
+        # Hermes keeps its terminal snapshot (the agent's environment) in
+        # $TMPDIR and removes it only on a clean exit: keep it in the
+        # workdir, which the runner deletes after every attempt.
+        tmp = hermes_home.parent / "tmp"
+        tmp.mkdir(mode=0o700, exist_ok=True)
+        env["TMPDIR"] = str(tmp)
         env_script = Path(env["HOME"]) / ENV_SCRIPT
         write_private(env_script, restore_env_script(env))  # holds credentials
         env[KEY_ENV] = self.api_key  # in the environment only, not in a file

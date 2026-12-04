@@ -373,6 +373,35 @@ def test_detached_tool_children_are_swept(
     check_swept_child(pidfile, record["run_id"])  # kills it even if a check fails
 
 
+def test_hermes_temp_files_are_in_the_workdir(
+    tmp_path: Path, hostile_env: DenyProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hermes snapshots the agent's environment (passed-through secrets
+    included) to $TMPDIR/hermes-snap-*.sh and removes it only when it exits
+    cleanly.  It must be in the attempt's workdir, which the runner deletes
+    even when it had to kill Hermes, not in the runner's TMPDIR."""
+    binary = find_binary("hermes")
+    if binary is None:
+        pytest.skip("hermes is not installed")
+    runner_tmp = tmp_path / "runner-tmp"
+    runner_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(runner_tmp))
+    # Unmatched globs stay as they are: "<runner-tmp>/*" means it is empty.
+    prompt = (
+        "# Temp probe\nItem: {id}\nWord: {word}\n"
+        f"Run: printf '%s|' {runner_tmp}/* \"$TMPDIR\"/hermes-snap-*\n"
+    )
+    bundle, items = probe_bundle(tmp_path, prompt, "hermes", binary)
+    with MockEndpoint() as mock:
+        result = swarm_run(tmp_path, bundle, items, "hermes", binary, mock.port)
+    assert result.exit_code == 0, result.output
+    (record,) = read_jsonl(tmp_path / "out" / "results.jsonl")
+    in_runner_tmp, snapshot, _ = json.loads(record["result"])["reversed"].split("|")
+    assert in_runner_tmp == f"{runner_tmp}/*"  # nothing there during the run
+    assert snapshot.startswith(f"{tmp_path / 'work'}/"), snapshot
+    assert Path(snapshot).name.startswith("hermes-snap-"), snapshot
+
+
 @pytest.mark.parametrize(
     "final, reason",
     [

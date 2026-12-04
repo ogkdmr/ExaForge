@@ -896,6 +896,22 @@ class TestHermes:
         assert_no_secret_leaks(env)
         assert_proxy_exempt(env)
 
+    def test_temp_files_stay_in_the_workdir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Hermes keeps its terminal snapshot (the agent's environment,
+        passed-through secrets included) in $TMPDIR and removes it only when
+        it exits cleanly, not when it is killed at the wall-clock limit.
+        $TMPDIR is in the attempt's private workdir, deleted after every
+        attempt."""
+        monkeypatch.setenv("TMPDIR", "/tmp")
+        cmd = HermesAdapter().build_command(HERMES_TASK, EP, tmp_path)
+        tmp = tmp_path / "tmp"
+        assert cmd.env["TMPDIR"] == str(tmp)
+        assert tmp.is_dir() and stat.S_IMODE(tmp.stat().st_mode) == 0o700
+        profile = (tmp_path / "home" / ".bash_profile").read_text()
+        assert f"export TMPDIR={tmp}" in profile  # the same for its commands
+
     def test_shell_is_always_bash(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

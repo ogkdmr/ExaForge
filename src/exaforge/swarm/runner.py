@@ -576,8 +576,9 @@ class AgentRunner:
             record["usage"] = result.usage.to_dict()
         kept_stderr: dict[str, Any] = {}
         if status != "ok":  # its stderr's start and end, before it is deleted
-            record.update(stderr_ends(capture_file(workdir, STDERR_FILE), _ATTEMPT_STDERR))
-            kept_stderr = stderr_ends(capture_file(workdir, STDERR_FILE), _MAX_STDERR)
+            stderr_path = capture_file(workdir, STDERR_FILE)
+            record.update(stderr_ends(stderr_path, _ATTEMPT_STDERR))
+            kept_stderr = stderr_ends(stderr_path, _MAX_STDERR)
         if self.config.keep_workdirs:
             record["workdir"] = str(workdir)
         else:

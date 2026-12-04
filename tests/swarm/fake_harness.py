@@ -1,25 +1,36 @@
 """A fake headless harness for the swarm tests (no model, no network).
 
-Mimics the output of the real CLIs: called as ``<fake> exec ... -`` it
-prints Codex-style JSONL events and writes ``--output-last-message``;
-otherwise it prints one Claude-style ``{"type": "result", ...}`` object.
-``--version`` prints a version line.
+Mimics the output of the real CLIs, chosen by its arguments:
 
-Behaviour comes from the prompt (stdin): ``FAKE_MODE=<mode>`` with mode
-one of ``ok`` (default), ``sleep`` (``FAKE_SLEEP=<seconds>`` first),
-``hang``, ``crash``, ``malformed``, ``is_error``, ``invalid``, ``flaky``
-(crash on the first call for this prompt; needs ``$FAKE_HARNESS_STATE``),
-``orphan`` (leave a same-group child and a setsid child behind, then
-answer) and ``big_usage``.  ``hang`` and ``orphan`` write their
-children's PIDs to ``fake_pids.txt`` in the working directory.  With
-``FAKE_NOISE=<bytes>`` it first writes that much junk to stdout; in
-``exec`` mode ``FAKE_EARLY_USAGE=<n>`` and ``FAKE_EARLY_FAILURE=1`` print
-a usage or failure event before that junk.
+* ``<fake> exec ... -``: Codex-style JSONL events, and the answer written
+  to ``--output-last-message``;
+* ``<fake> --mode json ...``: Pi-style JSONL events (which, like Pi's,
+  exit 0 even when the run failed);
+* ``<fake> chat -Q --query=<prompt> ...``: Hermes-style output: the answer
+  on stdout, ``session_id: ...`` on stderr, usage in
+  ``$HERMES_HOME/state.db``;
+* otherwise: one Claude-style ``{"type": "result", ...}`` object.
+
+``--version`` prints a version line; ``<fake> sandbox ... -- <cmd>`` runs
+``<cmd>`` (Codex's sandbox probe).
+
+Behaviour comes from the prompt (stdin, or ``--query=``):
+``FAKE_MODE=<mode>`` with mode one of ``ok`` (default), ``sleep``
+(``FAKE_SLEEP=<seconds>`` first), ``hang``, ``crash``, ``malformed``,
+``is_error``, ``invalid``, ``flaky`` (crash on the first call for this
+prompt; needs ``$FAKE_HARNESS_STATE``), ``orphan`` (leave a same-group
+child and a setsid child behind, then answer), ``big_usage`` and, for
+Hermes, ``reasoning_only`` (a reasoning box on stdout, no final answer).
+``hang`` and ``orphan`` write their children's PIDs to ``fake_pids.txt``
+in the working directory.  With ``FAKE_NOISE=<bytes>`` it first writes
+that much junk to stdout; Codex- and Pi-style, ``FAKE_EARLY_USAGE=<n>``
+and ``FAKE_EARLY_FAILURE=1`` print a usage or failure event before it.
 
 The answer: for a prompt with ``Item: X`` and ``Word: Y`` lines (the toy
 example) the correct toy JSON; for ``ECHO=<w>`` the JSON ``{"echo": "<w>"}``.
-Like the real CLIs it fails without a usable ``HOME`` directory, and in
-``exec`` mode without ``$CODEX_HOME/config.toml``.
+Like the real CLIs it fails without a usable ``HOME`` directory, and
+without its generated config (``$CODEX_HOME/config.toml``,
+``<--agent-dir>/models.json``, ``$HERMES_HOME/config.yaml``).
 Every call writes ``fake_invocation.json`` (argv, cwd, prompt and the
 whole environment it got) to the working directory, and appends start/end
 lines to ``$FAKE_HARNESS_LOG`` if set.  The harness environment is
@@ -31,6 +42,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -41,6 +53,35 @@ def log(event):
     if path:
         with open(path, "a") as fh:
             fh.write(f"{event} {time.time():.6f} {os.getpid()}\n")
+
+
+def style_of(argv):
+    if len(argv) > 1 and argv[1] == "exec":
+        return "codex"
+    if len(argv) > 1 and argv[1] == "chat":
+        return "hermes"
+    if "--mode" in argv and argv[argv.index("--mode") + 1 :][:1] == ["json"]:
+        return "pi"
+    return "claude"
+
+
+def prompt_of(argv, style):
+    if style == "hermes":
+        query = [a for a in argv if a.startswith("--query=")]
+        return query[0][len("--query=") :] if query else ""
+    return sys.stdin.read()
+
+
+def config_problem(argv, style):
+    if style == "codex":
+        path = os.path.join(os.environ.get("CODEX_HOME", ""), "config.toml")
+    elif style == "pi":
+        path = os.path.join(argv[argv.index("--agent-dir") + 1], "models.json")
+    elif style == "hermes":
+        path = os.path.join(os.environ.get("HERMES_HOME", ""), "config.yaml")
+    else:
+        return None
+    return None if os.path.isfile(path) else f"no config at {path!r}"
 
 
 def answer_for(prompt):
@@ -62,58 +103,132 @@ def sleeper(new_session):
     ).pid
 
 
-def emit(argv, text, usage, is_error=False, exit_code=0):
-    if len(argv) > 1 and argv[1] == "exec":
-        out = argv[argv.index("--output-last-message") + 1]
-        print(json.dumps({"type": "thread.started", "thread_id": "fake-thread"}))
-        print(json.dumps({"type": "turn.started"}))
-        if is_error:
-            print(json.dumps({"type": "turn.failed", "error": {"message": text}}))
-        else:
-            print(
-                json.dumps(
-                    {
-                        "type": "item.completed",
-                        "item": {"id": "item_0", "type": "agent_message", "text": text},
-                    }
-                )
+def emit_codex(argv, text, usage, is_error):
+    out = argv[argv.index("--output-last-message") + 1]
+    print(json.dumps({"type": "thread.started", "thread_id": "fake-thread"}))
+    print(json.dumps({"type": "turn.started"}))
+    if is_error:
+        print(json.dumps({"type": "turn.failed", "error": {"message": text}}))
+        return 1
+    item = {"id": "item_0", "type": "agent_message", "text": text}
+    print(json.dumps({"type": "item.completed", "item": item}))
+    with open(out, "w") as fh:
+        fh.write(text)
+    u = {"input_tokens": usage[0], "cached_input_tokens": 0, "output_tokens": usage[1]}
+    print(json.dumps({"type": "turn.completed", "usage": u}))
+    return 0
+
+
+def emit_pi(text, usage, is_error):
+    message = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "" if is_error else text}],
+        "usage": {
+            "input": usage[0],
+            "output": usage[1],
+            "cacheRead": 0,
+            "cacheWrite": 0,
+        },
+        "stopReason": "error" if is_error else "stop",
+    }
+    if is_error:
+        message["errorMessage"] = text
+    for event in (
+        {"type": "session", "version": 3, "id": "fake-session", "cwd": os.getcwd()},
+        {"type": "agent_start"},
+        {"type": "turn_start"},
+        {"type": "message_end", "message": message},
+        {"type": "turn_end", "message": message, "toolResults": []},
+        {"type": "agent_end", "messages": [message], "willRetry": False},
+        {"type": "agent_settled", "aborted": False},
+    ):
+        print(json.dumps(event))
+    return 0  # like Pi: JSON mode exits 0 even when the run failed
+
+
+REASONING_BOX = (
+    "\u250c\u2500 Reasoning \u2500\u2500\u2510\n"
+    "The expected tool is likely terminal, not a literal Bash namespace...\n"
+    "\u2514\u2500\u2500\u2500\u2500\u2518"
+)
+
+
+def emit_hermes(
+    text, usage, is_error, final=None, turn_end="text_response(finish_reason=stop)"
+):
+    """Like Hermes -Q: *text* on stdout, the session on stderr, and in
+    HERMES_HOME the session's usage and last assistant message (*final*:
+    content and finish_reason) in state.db and its turn-end diagnostic in
+    logs/agent.log."""
+    home = os.environ["HERMES_HOME"]
+    content, finish = final if final is not None else (text, "stop")
+    con = sqlite3.connect(os.path.join(home, "state.db"))
+    con.execute(  # the sessions columns of Hermes 0.19 that the adapter reads
+        "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, input_tokens INT,"
+        " output_tokens INT, cache_read_tokens INT, cache_write_tokens INT,"
+        " api_call_count INT, tool_call_count INT, end_reason TEXT)"
+    )
+    con.execute(  # the columns Hermes 0.19's messages table has and the adapter reads
+        "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id TEXT,"
+        " role TEXT, content TEXT, finish_reason TEXT, tool_calls TEXT,"
+        " active INTEGER NOT NULL DEFAULT 1)"
+    )
+    con.execute(
+        "INSERT INTO sessions VALUES (?, ?, ?, 0, 0, 2, 1, NULL)",
+        ("fake-session", usage[0], usage[1]),
+    )
+    con.execute(
+        "INSERT INTO messages (session_id, role, content, finish_reason)"
+        " VALUES ('fake-session', 'user', 'the prompt', NULL),"
+        " ('fake-session', 'assistant', ?, ?)",
+        (content, finish),
+    )
+    con.commit()
+    con.close()
+    if turn_end:
+        os.makedirs(os.path.join(home, "logs"), exist_ok=True)
+        with open(os.path.join(home, "logs", "agent.log"), "a") as fh:
+            fh.write(
+                f"INFO agent.conversation_loop: Turn ended: reason={turn_end} "
+                "model=m api_calls=2/90 budget=2/90 tool_turns=1 "
+                "last_msg_role=assistant response_len=1 session=fake-session\n"
             )
-            with open(out, "w") as fh:
-                fh.write(text)
-            print(
-                json.dumps(
-                    {
-                        "type": "turn.completed",
-                        "usage": {
-                            "input_tokens": usage[0],
-                            "cached_input_tokens": 0,
-                            "output_tokens": usage[1],
-                        },
-                    }
-                )
-            )
+    print(text)
+    sys.stderr.write("\nsession_id: fake-session\n")
+    return 1 if is_error else 0
+
+
+def emit_claude(text, usage, is_error):
+    print("some banner line that is not JSON")
+    envelope = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": is_error,
+        "result": text,
+        "num_turns": 2,
+        "session_id": "fake-session",
+        "usage": {
+            "input_tokens": usage[0],
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": usage[1],
+        },
+    }
+    print(json.dumps(envelope))
+    return 1 if is_error else 0
+
+
+def emit(argv, style, text, usage, is_error=False):
+    if style == "codex":
+        code = emit_codex(argv, text, usage, is_error)
+    elif style == "pi":
+        code = emit_pi(text, usage, is_error)
+    elif style == "hermes":
+        code = emit_hermes(text, usage, is_error)
     else:
-        print("some banner line that is not JSON")
-        print(
-            json.dumps(
-                {
-                    "type": "result",
-                    "subtype": "success",
-                    "is_error": is_error,
-                    "result": text,
-                    "num_turns": 2,
-                    "session_id": "fake-session",
-                    "usage": {
-                        "input_tokens": usage[0],
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 0,
-                        "output_tokens": usage[1],
-                    },
-                }
-            )
-        )
+        code = emit_claude(text, usage, is_error)
     sys.stdout.flush()
-    sys.exit(exit_code)
+    sys.exit(code)
 
 
 def main():
@@ -121,7 +236,11 @@ def main():
     if "--version" in argv:
         print("fake-harness 0.0.1")
         return
-    prompt = sys.stdin.read()
+    if len(argv) > 1 and argv[1] == "sandbox":  # Codex's sandbox probe
+        command = argv[argv.index("--") + 1 :]
+        os.execvp(command[0], command)
+    style = style_of(argv)
+    prompt = prompt_of(argv, style)
     log("start")
     with open("fake_invocation.json", "w") as fh:
         json.dump(
@@ -133,32 +252,31 @@ def main():
             },
             fh,
         )
-    # Like the real CLIs, fail without a usable home or (Codex) config.
+    # Like the real CLIs, fail without a usable home or generated config.
     home = os.environ.get("HOME", "")
     if not os.path.isdir(home):
         sys.stderr.write(f"fake harness: HOME {home!r} is not a directory\n")
         sys.exit(5)
-    if len(argv) > 1 and argv[1] == "exec":
-        config = os.path.join(os.environ.get("CODEX_HOME", ""), "config.toml")
-        if not os.path.isfile(config):
-            sys.stderr.write(f"fake harness: no Codex config at {config!r}\n")
-            sys.exit(6)
-    if len(argv) > 1 and argv[1] == "exec":  # Codex events before the noise
-        early = re.search(r"FAKE_EARLY_USAGE=(\d+)", prompt)
-        if early:
-            n = int(early.group(1))
-            usage_event = {
-                "input_tokens": n,
-                "cached_input_tokens": 0,
-                "output_tokens": n,
-            }
-            print(json.dumps({"type": "turn.completed", "usage": usage_event}))
-        if "FAKE_EARLY_FAILURE=1" in prompt:
-            print(
-                json.dumps(
-                    {"type": "turn.failed", "error": {"message": "early failure"}}
-                )
-            )
+    problem = config_problem(argv, style)
+    if problem:
+        sys.stderr.write(f"fake harness: {problem}\n")
+        sys.exit(6)
+    early = re.search(r"FAKE_EARLY_USAGE=(\d+)", prompt)
+    if early and style in ("codex", "pi"):  # accounting events before the noise
+        n = int(early.group(1))
+        if style == "codex":
+            u = {"input_tokens": n, "cached_input_tokens": 0, "output_tokens": n}
+            print(json.dumps({"type": "turn.completed", "usage": u}))
+        else:
+            u = {"input": n, "output": n, "cacheRead": 0, "cacheWrite": 0}
+            message = {"role": "assistant", "content": [], "usage": u}
+            print(json.dumps({"type": "message_end", "message": message}))
+    if "FAKE_EARLY_FAILURE=1" in prompt and style == "codex":
+        failed = {"type": "turn.failed", "error": {"message": "early failure"}}
+        print(json.dumps(failed))
+    elif "FAKE_EARLY_FAILURE=1" in prompt and style == "pi":
+        failed = {"type": "auto_retry_end", "success": False, "finalError": "early"}
+        print(json.dumps(failed))
     noise = int((re.search(r"FAKE_NOISE=(\d+)", prompt) or [None, "0"])[1])
     if noise:  # a chatty agent: this many bytes of stdout before the result
         line = "noise from a chatty agent\n"
@@ -182,7 +300,7 @@ def main():
             print("this is {not json")
             return
         elif mode == "is_error":
-            emit(argv, "API Error: 500 simulated", usage, is_error=True, exit_code=1)
+            emit(argv, style, "API Error: 500 simulated", usage, is_error=True)
         elif mode == "invalid":
             answer = json.dumps({"unexpected": True})
         elif mode == "flaky":
@@ -198,7 +316,10 @@ def main():
                 fh.write(" ".join(map(str, pids)))
         elif mode == "big_usage":
             usage = (900_000, 200_000)
-        emit(argv, answer, usage)
+        elif mode == "reasoning_only" and style == "hermes":
+            # Seen with Ergo: the last turn was reasoning only, no answer.
+            sys.exit(emit_hermes(REASONING_BOX, usage, False, final=("", "stop")))
+        emit(argv, style, answer, usage)
     finally:
         log("end")
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -15,7 +17,9 @@ from exaforge.swarm.harness import (
     ClaudeCodeAdapter,
     CodexAdapter,
     HarnessAdapter,
+    HermesAdapter,
     OpenClaudeAdapter,
+    PiAdapter,
 )
 from exaforge.swarm.runner import (
     MARKER_ENV,
@@ -196,6 +200,43 @@ async def test_cancel_kills_every_agent(
     assert summary["interrupted"] is True
 
 
+async def test_hermes_without_a_final_answer_is_retried(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    """Seen with Ergo: Hermes's last turn was reasoning only, so stdout held
+    the reasoning box and no answer, and Hermes exited 0. That is a failed
+    attempt, retried, not an answer to validate (which would be final)."""
+    runner = make_runner(
+        tmp_path, echo_bundle, HermesAdapter(fake_harness), max_retries=1
+    )
+    await runner.run([echo_item("r1", mode="reasoning_only")])
+    results, quarantined = outputs(runner)
+    assert results == []
+    (record,) = quarantined
+    assert record["status"] == "failed" and record["attempts"] == 2, record
+    assert "no final answer" in record["reason"]
+
+
+async def test_workdirs_are_private(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    """Workdirs hold prompts, outputs and (for Hermes) a file with the
+    agent's environment: the run's root and every attempt directory are
+    the owner's only, whatever the umask."""
+    old_umask = os.umask(0o022)
+    try:
+        runner = make_runner(
+            tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), keep_workdirs=True
+        )
+        await runner.run([echo_item("p1")])
+    finally:
+        os.umask(old_umask)
+    (result,), _ = outputs(runner)
+    workdir = Path(result["attempt_log"][0]["workdir"])
+    assert stat.S_IMODE(runner.work_root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(workdir.stat().st_mode) == 0o700
+
+
 async def test_leftovers_of_a_finished_agent_are_killed(
     tmp_path: Path, echo_bundle: Path, fake_harness: str
 ) -> None:
@@ -273,13 +314,19 @@ async def test_invalid_answer_keeps_what_was_parsed(
     assert record["answer"] == '{"unexpected": true}'
 
 
+@pytest.mark.parametrize(
+    "adapter",
+    [OpenClaudeAdapter, ClaudeCodeAdapter, CodexAdapter, PiAdapter, HermesAdapter],
+)
 async def test_token_budget(
-    tmp_path: Path, echo_bundle: Path, fake_harness: str
+    tmp_path: Path, echo_bundle: Path, fake_harness: str, adapter: type
 ) -> None:
+    """Each adapter's usage reaches the budget check (Hermes's from the
+    fake's state.db, whose sessions table has the columns Hermes's has)."""
     runner = make_runner(
         tmp_path,
         echo_bundle,
-        OpenClaudeAdapter(fake_harness),
+        adapter(fake_harness),
         max_tokens=10_000,
         max_retries=2,
     )
@@ -793,23 +840,26 @@ async def test_scratch_and_output_are_private(
     [("FAKE_EARLY_USAGE=10000", "budget_exceeded"), ("FAKE_EARLY_FAILURE=1", "failed")],
     ids=["usage", "failure"],
 )
-async def test_codex_events_before_a_long_output_still_count(
+@pytest.mark.parametrize("adapter", [CodexAdapter, PiAdapter])
+async def test_events_before_a_long_output_still_count(
     tmp_path: Path,
     echo_bundle: Path,
     fake_harness: str,
     monkeypatch: pytest.MonkeyPatch,
     early: str,
     status: str,
+    adapter: type[HarnessAdapter],
 ) -> None:
     """Review follow-up: the runner keeps only the tail of stdout, and the
-    Codex usage and failure events before it were dropped with the rest."""
+    usage and failure events before it were dropped with the rest (Codex's
+    turn.completed and turn.failed, Pi's message_end and auto_retry_end)."""
     import exaforge.swarm.runner as runner_mod
 
     monkeypatch.setattr(runner_mod, "_READ_LIMIT", 64 << 10)
     runner = make_runner(
         tmp_path,
         echo_bundle,
-        CodexAdapter(fake_harness),
+        adapter(fake_harness),
         max_tokens=5000,
         max_retries=0,
     )

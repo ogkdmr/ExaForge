@@ -57,12 +57,15 @@ ALLOWED_ENV: frozenset[str] = frozenset(
 ALLOWED_ENV_PREFIXES: tuple[str, ...] = ("LC_",)
 
 #: Set only by adapters and the runner, never inherited or passed through
-#: (``CLAUDE`` covers ``CLAUDECODE``, ``CLAUDE_CODE_*``, ``CLAUDE_CONFIG_DIR``).
+#: (``CLAUDE`` covers ``CLAUDECODE``, ``CLAUDE_CODE_*``, ``CLAUDE_CONFIG_DIR``;
+#: ``PI_`` and ``HERMES_`` are where those CLIs look for their config).
 RESERVED_ENV_PREFIXES: tuple[str, ...] = (
     "OPENAI_",
     "ANTHROPIC_",
     "CLAUDE",
     "CODEX_",
+    "PI_",
+    "HERMES_",
     "EXAFORGE_SWARM_",
 )
 RESERVED_ENV: frozenset[str] = frozenset({"HOME"})
@@ -71,6 +74,13 @@ RESERVED_ENV: frozenset[str] = frozenset({"HOME"})
 MARKER_ENV = "EXAFORGE_SWARM_AGENT"
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+#: One exact tool name, as an allowlist entry: letters, digits and ``_``
+#: (``Bash``, ``WebFetch``, ``read_file``, ``mcp__server__tool``).
+_TOOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+#: Words harnesses read as a whole set of tools: ``--tools default``
+#: (Claude Code, OpenClaude) and Hermes's ``all``.
+TOOL_ALIASES = frozenset({"all", "default"})
 
 #: Placeholder API key; Aegis-launched vLLM endpoints do not check keys.
 DUMMY_API_KEY = "dummy"
@@ -101,14 +111,19 @@ class AgentTask:
     json_schema: dict[str, Any] | None = None
     env_passthrough: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        check_tool_names(self.tools)  # no adapter ever sees anything else
+
 
 @dataclass(frozen=True)
 class EndpointRef:
-    """The endpoint an agent talks to: base URL without ``/v1``, and the
-    served model name (vLLM ``--served-model-name``)."""
+    """The endpoint an agent talks to: base URL without ``/v1``, the served
+    model name (vLLM ``--served-model-name``) and, when preflight read it
+    from ``GET /v1/models``, the model's ``max_model_len``."""
 
     url: str
     model: str
+    max_model_len: int | None = None
 
     @property
     def host(self) -> str:
@@ -233,7 +248,8 @@ class HarnessAdapter(ABC):
 
     def check_tools(self, tools: Sequence[str]) -> list[str]:
         """Return warnings about a tool allowlist this harness cannot
-        honour exactly (default: none)."""
+        honour exactly (default: none); raise ``ValueError`` for one it must
+        not run with."""
         return []
 
     def output_tokens_per_call(self) -> int | None:
@@ -244,8 +260,13 @@ class HarnessAdapter(ABC):
         """
         return None
 
+    def version_env(self) -> dict[str, str]:
+        """Extra variables for the ``--version`` check (default: none)."""
+        return {}
+
     def healthcheck(self, timeout: float = 30.0) -> HealthReport:
-        """Check that the binary exists and answers ``--version``."""
+        """Check that the binary exists and answers ``--version``; the
+        report names it by its absolute path."""
         path = shutil.which(self.binary)
         if path is None:
             hint = f" {self.install_hint}" if self.install_hint else ""
@@ -257,6 +278,9 @@ class HarnessAdapter(ABC):
                 f"{self.name}: executable {self.binary!r} not found on PATH."
                 f"{hint} (adapter status: {self.verification})",
             )
+        # A relative PATH entry (`bin`) gives a relative path, which would not
+        # resolve from another directory (Codex's sandbox probe, the agents).
+        path = os.path.abspath(path)
         try:
             with tempfile.TemporaryDirectory(prefix="exaforge-healthcheck-") as home:
                 proc = subprocess.run(
@@ -264,7 +288,7 @@ class HarnessAdapter(ABC):
                     capture_output=True,
                     text=True,
                     timeout=timeout,
-                    env={**harness_env(), "HOME": home},
+                    env={**harness_env(), "HOME": home, **self.version_env()},
                     stdin=subprocess.DEVNULL,
                 )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -358,12 +382,39 @@ def harness_env(
     return env
 
 
+def check_tool_names(tools: Sequence[str]) -> list[str]:
+    """Validate an allowlist (``agent.tools``); return it as a list.
+
+    Allowlists fail closed: every entry must name exactly one tool, so
+    ``ValueError`` for anything a harness could read as more.  That covers
+    an empty or blank entry, a ``,`` or space (both separate list items),
+    ``+name``/``-name`` (Pi's changes to its default tools; a leading ``-``
+    is also an option to the CLI), ``*`` patterns, permission rules such as
+    ``Bash(git:*)``, and :data:`TOOL_ALIASES`.  Each adapter then accepts
+    only the names it can grant exactly.
+    """
+    bad = [
+        t
+        for t in tools
+        if not isinstance(t, str)
+        or not _TOOL_NAME.fullmatch(t)
+        or t.lower() in TOOL_ALIASES
+    ]
+    if bad:
+        raise ValueError(
+            f"agent.tools {bad!r} are not exact tool names: each entry names one "
+            "tool (letters, digits and _), never a list, pattern, modifier, "
+            f"permission rule or {sorted(TOOL_ALIASES)}"
+        )
+    return list(tools)
+
+
 def check_env_passthrough(names: Sequence[str]) -> list[str]:
     """Validate ``env_passthrough`` names; return them as a list.
 
     Raises ``ValueError`` for a malformed name or one an adapter sets
     itself (``HOME``, ``OPENAI_*``, ``ANTHROPIC_*``, ``CLAUDE*``,
-    ``CODEX_*``, ``EXAFORGE_SWARM_*``).
+    ``CODEX_*``, ``PI_*``, ``HERMES_*``, ``EXAFORGE_SWARM_*``).
     """
     for name in names:
         if not _ENV_NAME.fullmatch(name):

@@ -9,11 +9,12 @@ appends ``/v1/messages`` to ``ANTHROPIC_BASE_URL``)::
         claude -p --output-format json --no-session-persistence --model <model> \\
         --permission-mode dontAsk --allowedTools Bash --tools Bash
 
-Status: **endpoint verification pending** (vLLM ``/v1/messages`` with
-Ergo).  Checked so far with Claude Code 2.1.335 against a local mock of
-the Messages API (streaming ``tool_use`` -> ``tool_result`` -> text): exit
-0, two turns, the Bash tool ran under ``dontAsk``, usage reported.  What
-the mock saw, and why the settings below are what they are:
+Status: **verified** against vLLM 0.26.1 ``/v1/messages`` with Ergo on
+Aurora (toy swarm 8/8; jobs 9159014, 9159674 and 9159732).  Before that,
+Claude Code 2.1.335 was checked against a local mock of the Messages API
+(streaming ``tool_use`` -> ``tool_result`` -> text): exit 0, two turns,
+the Bash tool ran under ``dontAsk``, usage reported.  What the mock saw,
+and why the settings below are what they are:
 
 * Each agent gets an empty ``HOME`` (and ``CLAUDE_CONFIG_DIR`` inside it):
   no user settings, hooks, plugins, credentials or CLAUDE.md leak in.
@@ -77,6 +78,9 @@ _QUIET_VARS = {
     "DISABLE_ERROR_REPORTING": "1",
     "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     "ENABLE_TOOL_SEARCH": "false",
+    # No CLAUDE.md/CLAUDE.local.md from the workdir or any directory above it
+    # (a workdir root inside a repository would otherwise steer every agent).
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
 }
 
 
@@ -86,8 +90,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
     name = "claude_code"
     default_binary = "claude"
     verification = (
-        "mock-verified (Claude Code 2.1.335 against a local Messages-API mock); "
-        "endpoint verification pending (vLLM /v1/messages with Ergo)"
+        "verified: toy swarm 8/8 against vLLM 0.26.1 /v1/messages with Ergo "
+        "on Aurora (jobs 9159014, 9159674, 9159732)"
     )
     install_hint = "Install Claude Code: https://docs.claude.com/en/docs/claude-code"
 

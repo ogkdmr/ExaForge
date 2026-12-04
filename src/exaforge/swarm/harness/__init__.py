@@ -15,10 +15,19 @@ from exaforge.swarm.harness.base import (
 )
 from exaforge.swarm.harness.claude_code import ClaudeCodeAdapter
 from exaforge.swarm.harness.codex import CodexAdapter
+from exaforge.swarm.harness.hermes import HermesAdapter
 from exaforge.swarm.harness.openclaude import OpenClaudeAdapter
+from exaforge.swarm.harness.pi import PiAdapter
 
 HARNESSES: dict[str, type[HarnessAdapter]] = {
-    cls.name: cls for cls in (OpenClaudeAdapter, ClaudeCodeAdapter, CodexAdapter)
+    cls.name: cls
+    for cls in (
+        OpenClaudeAdapter,
+        ClaudeCodeAdapter,
+        CodexAdapter,
+        PiAdapter,
+        HermesAdapter,
+    )
 }
 
 __all__ = [
@@ -31,7 +40,9 @@ __all__ = [
     "HarnessCommand",
     "HarnessResult",
     "HealthReport",
+    "HermesAdapter",
     "OpenClaudeAdapter",
+    "PiAdapter",
     "TokenUsage",
     "get_harness",
 ]

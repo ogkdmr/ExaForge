@@ -1,31 +1,62 @@
 """OpenAI Codex CLI adapter (Responses API endpoint), issue #20.
 
-Status: **unverified**.  Built from the documented Codex CLI interface
-(``codex exec``, ``config.toml`` model providers); the ``codex`` binary is
-not installed on the login node, so neither the command line nor vLLM's
-``/v1/responses`` route has been exercised.  :meth:`healthcheck` reports a
-missing binary clearly before any agent starts.
+Status: **verified** with Codex CLI 0.173.0 (``npm install -g
+@openai/codex@0.173.0``) against vLLM 0.26.1 ``/v1/responses`` with Ergo
+on Aurora (toy swarm 8/8; jobs 9159674 and 9159732), after a local mock
+of ``/v1/responses`` (the ``exec_command`` tool ran, the answer was right).
 
 Each agent gets an empty ``HOME`` and its own ``CODEX_HOME`` inside its
-workdir, holding a generated ``config.toml``: a custom model provider pointing at
-``http://<ep>/v1`` with ``wire_api = "responses"`` and a dummy key read
-from an environment variable, ``approval_policy = "never"`` (never ask),
-and a configurable sandbox (default ``workspace-write`` with network on,
-since agents call external APIs through the facility proxy).  Then::
+workdir, holding a generated ``config.toml``:
 
-    <prompt on stdin> | codex exec --json --skip-git-repo-check \\
-        --output-last-message <workdir>/last_message.txt -
+* a custom model provider: ``base_url = http://<ep>/v1``,
+  ``wire_api = "responses"`` (the only wire API Codex 0.173 accepts; the
+  ``wire_api`` option takes only that value) and a
+  dummy key read from :data:`KEY_ENV`;
+* ``approval_policy = "never"`` (nothing waits for a person) and a
+  configurable sandbox, ``workspace-write`` with network on by default;
+* ``model_context_window`` = the endpoint's ``max_model_len`` when
+  preflight read it (for an unknown model Codex otherwise assumes one);
+* ``allow_login_shell = false``: commands run with ``bash -c``, not
+  ``bash -lc``, so ``/etc/profile`` (Lmod on Aurora) cannot replace
+  ``PATH`` or add ``LD_LIBRARY_PATH``/``PYTHONPATH`` to the default-deny
+  environment;
+* only plain function tools in requests (``exec_command``,
+  ``write_stdin``, ``view_image``): no hosted ``web_search`` (vLLM cannot
+  run it), no sub-agents (they would bypass the scheduler's KV
+  admission), no goal tools, no ``request_user_input``, no bundled
+  OpenAI-product skills (about 2.5 KB of prompt per turn);
+* no network calls besides the endpoint: no update check, analytics,
+  feedback, history file, or the startup plugin sync (which otherwise
+  contacts api.github.com and chatgpt.com).
 
-``--json`` prints JSONL events (``thread.started``, ``item.completed``,
-``turn.completed`` with ``usage``, ``turn.failed``, ``error``); the final
-answer is read from the last-message file, falling back to the last
-``agent_message`` item.  Codex has no built-in tool allowlist: it always
-has its shell tool, so ``agent.tools`` is not applied.
+Then::
+
+    <prompt on stdin> | codex exec --json --skip-git-repo-check --strict-config \\
+        --ephemeral --output-last-message <workdir>/last_message.txt -
+
+``--strict-config`` makes a key this Codex version does not know an error
+instead of being ignored, so a renamed setting cannot silently change what
+an agent may do.  ``--json`` prints JSONL events (``thread.started``,
+``item.completed``, ``turn.completed`` with ``usage``, ``turn.failed``,
+``error``); the answer is read from the last-message file, falling back to
+the last ``agent_message`` item.  Codex has no tool allowlist, so
+``agent.tools`` is not applied.
+
+**Sandbox on Aurora.**  Codex's ``read-only`` and ``workspace-write``
+sandboxes need bubblewrap, i.e. unprivileged user namespaces.  Aurora
+login nodes have ``/proc/sys/user/max_user_namespaces = 0`` (and no
+Landlock), so every command fails there with ``bwrap: Creating new
+namespace failed`` while Codex still exits 0.  :meth:`healthcheck`
+therefore runs one command through ``codex sandbox`` and refuses to start
+the swarm when the sandbox cannot run; set ``sandbox: danger-full-access``
+where that is so.
 """
 
 from __future__ import annotations
 
 import json
+import subprocess
+import tempfile
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -37,10 +68,13 @@ from exaforge.swarm.harness.base import (
     HarnessAdapter,
     HarnessCommand,
     HarnessResult,
+    HealthReport,
     TokenUsage,
+    harness_env,
     require_absolute,
 )
-from exaforge.swarm.harness.streams import STDOUT_FILE, iter_lines
+from exaforge.swarm.harness.streams import STDOUT_FILE, iter_lines, json_event
+from exaforge.swarm.private import private_dir, write_private
 
 PROVIDER_ID = "exaforge"
 KEY_ENV = "EXAFORGE_SWARM_API_KEY"
@@ -48,21 +82,44 @@ LAST_MESSAGE = "last_message.txt"
 SCHEMA_FILE = "output_schema.json"
 
 SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
+UNSANDBOXED = "danger-full-access"
+
+#: Printed by the sandbox probe; its absence means the sandbox failed.
+_PROBE_MARK = "exaforge-codex-sandbox-ok"
+
+#: Fixed settings for every agent (see the module docstring).
+_SWARM_SETTINGS = """\
+approval_policy = "never"
+allow_login_shell = false
+project_doc_max_bytes = 0
+web_search = "disabled"
+check_for_update_on_startup = false
+
+[agents]
+enabled = false
+
+[features]
+goals = false
+plugins = false
+
+[tools.experimental_request_user_input]
+enabled = false
+
+[skills.bundled]
+enabled = false
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[history]
+persistence = "none"
+"""
 
 
 _MAX_ERRORS = 20  # failure messages kept per attempt
-
-
-def _event(line: str | None) -> dict[str, Any] | None:
-    """One JSONL line as a Codex event, or ``None`` for anything else."""
-    text = (line or "").strip()
-    if not text.startswith("{"):
-        return None
-    try:
-        event = json.loads(text)
-    except ValueError:
-        return None
-    return event if isinstance(event, dict) and "type" in event else None
 
 
 def _toml_str(value: str) -> str:
@@ -76,10 +133,10 @@ class CodexAdapter(HarnessAdapter):
     name = "codex"
     default_binary = "codex"
     verification = (
-        "unverified: built from the documented Codex CLI config; not yet run "
-        "(codex is not installed on the login node)"
+        "verified: toy swarm 8/8 against vLLM 0.26.1 /v1/responses with Ergo "
+        "on Aurora (Codex CLI 0.173.0; jobs 9159674, 9159732)"
     )
-    install_hint = "Install with `npm install -g @openai/codex`."
+    install_hint = "Install with `npm install -g @openai/codex@0.173.0`."
 
     def __init__(
         self,
@@ -93,10 +150,13 @@ class CodexAdapter(HarnessAdapter):
     ) -> None:
         if sandbox not in SANDBOX_MODES:
             raise ValueError(f"sandbox must be one of {SANDBOX_MODES}, got {sandbox!r}")
+        if wire_api != "responses":  # kept so existing manifests still load
+            raise ValueError(
+                f"wire_api: Codex 0.173 supports only 'responses', got {wire_api!r}"
+            )
         super().__init__(binary, api_key=api_key, extra_args=extra_args)
         self.sandbox = sandbox
         self.network_access = network_access
-        self.wire_api = wire_api
 
     def render_config(self, endpoint: EndpointRef) -> str:
         """The per-agent ``config.toml``."""
@@ -104,14 +164,17 @@ class CodexAdapter(HarnessAdapter):
             "# Generated by ExaForge for one swarm agent (CODEX_HOME is per agent).",
             f"model = {_toml_str(endpoint.model)}",
             f"model_provider = {_toml_str(PROVIDER_ID)}",
-            'approval_policy = "never"',
             f"sandbox_mode = {_toml_str(self.sandbox)}",
-            "",
+        ]
+        if endpoint.max_model_len:  # else Codex assumes a context window
+            lines.append(f"model_context_window = {int(endpoint.max_model_len)}")
+        lines += [
+            _SWARM_SETTINGS,
             f"[model_providers.{PROVIDER_ID}]",
             'name = "ExaForge swarm endpoint"',
             f"base_url = {_toml_str(endpoint.url + '/v1')}",
             f"env_key = {_toml_str(KEY_ENV)}",
-            f"wire_api = {_toml_str(self.wire_api)}",
+            'wire_api = "responses"',
         ]
         if self.sandbox == "workspace-write":
             lines += [
@@ -124,11 +187,8 @@ class CodexAdapter(HarnessAdapter):
     def build_command(
         self, task: AgentTask, endpoint: EndpointRef, workdir: Path
     ) -> HarnessCommand:
-        codex_home = require_absolute(workdir) / "codex_home"
-        codex_home.mkdir(parents=True, exist_ok=True)
-        (codex_home / "config.toml").write_text(
-            self.render_config(endpoint), encoding="utf-8"
-        )
+        codex_home = private_dir(require_absolute(workdir) / "codex_home")
+        write_private(codex_home / "config.toml", self.render_config(endpoint))
         env = self.base_env(task, endpoint, workdir)
         env["CODEX_HOME"] = str(codex_home)
         env[KEY_ENV] = self.api_key
@@ -137,12 +197,14 @@ class CodexAdapter(HarnessAdapter):
             "exec",
             "--json",
             "--skip-git-repo-check",
+            "--strict-config",
+            "--ephemeral",
             "--output-last-message",
             str(workdir / LAST_MESSAGE),
         ]
         if task.json_schema is not None:
             schema_path = workdir / SCHEMA_FILE
-            schema_path.write_text(json.dumps(task.json_schema), encoding="utf-8")
+            write_private(schema_path, json.dumps(task.json_schema))
             argv += ["--output-schema", str(schema_path)]
         argv += self.extra_args
         argv.append("-")  # read the prompt from stdin
@@ -168,10 +230,10 @@ class CodexAdapter(HarnessAdapter):
         last_agent_text: str | None = None
         usage: TokenUsage | None = None
         errors: list[str] = []
-        meta: dict[str, Any] = {}
+        meta: dict[str, Any] = {"commands": 0}
         events = skipped = 0
         for line in lines:
-            event = _event(line)
+            event = json_event(line)
             if event is None:
                 skipped += line is None
                 continue
@@ -196,6 +258,10 @@ class CodexAdapter(HarnessAdapter):
                     item.get("text"), str
                 ):
                     last_agent_text = item["text"]
+                elif item.get("type") == "command_execution":
+                    meta["commands"] += 1
+                    if item.get("exit_code") != 0:
+                        meta["failed_commands"] = meta.get("failed_commands", 0) + 1
 
         meta["events"] = events
         if skipped:
@@ -226,10 +292,71 @@ class CodexAdapter(HarnessAdapter):
             meta=meta,
         )
 
+    def healthcheck(self, timeout: float = 30.0) -> HealthReport:
+        """``codex --version``, then one command through the configured
+        sandbox: a sandbox that cannot start fails every command while
+        Codex itself exits 0, so it must stop the run before any agent."""
+        report = super().healthcheck(timeout)
+        if not report.ok or self.sandbox == UNSANDBOXED:
+            return report
+        problem = self.sandbox_problem(report.binary or self.binary, timeout)
+        if problem is None:
+            return report
+        return HealthReport(
+            False,
+            self.name,
+            report.binary,
+            report.version,
+            f"codex: the {self.sandbox!r} sandbox cannot run commands on this node "
+            f"({problem}). Codex's Linux sandbox needs unprivileged user "
+            "namespaces (see /proc/sys/user/max_user_namespaces). Set "
+            "harness_options.codex.sandbox: danger-full-access to run without it, "
+            "as the other harnesses do (see docs/writing-a-task.md, Security model).",
+        )
+
+    def sandbox_problem(self, binary: str, timeout: float = 30.0) -> str | None:
+        """Run ``echo`` through ``codex sandbox`` with the sandbox agents get
+        (mode and, for ``workspace-write``, network policy); ``None`` if it
+        printed the marker, otherwise what went wrong."""
+        policy = ["-c", f"sandbox_mode={_toml_str(self.sandbox)}"]
+        if self.sandbox == "workspace-write":
+            network = "true" if self.network_access else "false"
+            policy += ["-c", f"sandbox_workspace_write.network_access={network}"]
+        with tempfile.TemporaryDirectory(prefix="exaforge-codex-probe-") as tmp:
+            home = private_dir(Path(tmp) / "home")
+            try:
+                proc = subprocess.run(
+                    [
+                        binary,
+                        "sandbox",
+                        *policy,
+                        "--",
+                        "/bin/sh",
+                        "-c",
+                        f"echo {_PROBE_MARK}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    cwd=tmp,
+                    env={**harness_env(), "HOME": str(home), "CODEX_HOME": tmp},
+                    stdin=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return f"`codex sandbox` failed: {exc}"
+        if _PROBE_MARK in proc.stdout:
+            return None
+        lines = [
+            line
+            for line in proc.stderr.splitlines()
+            if line.strip() and not line.startswith("WARNING: proceeding")
+        ]
+        return (lines[-1] if lines else f"exit {proc.returncode}, no output")[:300]
+
     def check_tools(self, tools: Sequence[str]) -> list[str]:
         if not tools:
             return []
         return [
-            f"codex has no built-in tool allowlist; agent.tools {list(tools)} is not "
-            f"applied (Codex always has its shell tool, sandbox={self.sandbox})"
+            f"codex has no tool allowlist; agent.tools {list(tools)} is not applied "
+            f"(Codex always has its exec_command shell tool, sandbox={self.sandbox})"
         ]

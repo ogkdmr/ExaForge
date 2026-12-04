@@ -4,6 +4,7 @@ shipped toy example (no endpoint is contacted: preflight is off or faked)."""
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -52,7 +53,9 @@ def test_help() -> None:
     assert result.exit_code == 0 and "--harness" in result.output
 
 
-@pytest.mark.parametrize("harness", ["openclaude", "claude_code", "codex"])
+@pytest.mark.parametrize(
+    "harness", ["openclaude", "claude_code", "codex", "pi", "hermes"]
+)
 def test_toy_example_end_to_end(
     tmp_path: Path, endpoints_txt: Path, fake_harness: str, harness: str
 ) -> None:
@@ -253,7 +256,9 @@ def test_bad_placement_and_harness(tmp_path: Path, endpoints_txt: Path) -> None:
         "cloud",
     )
     assert result.exit_code == 2
-    result = swarm_run(tmp_path, "--endpoints", str(endpoints_txt), "--harness", "pi")
+    result = swarm_run(
+        tmp_path, "--endpoints", str(endpoints_txt), "--harness", "aider"
+    )
     assert result.exit_code == 2 and "Unknown harness" in result.output
 
 
@@ -270,7 +275,88 @@ def test_missing_codex_binary_is_reported(tmp_path: Path, endpoints_txt: Path) -
         "m",
     )
     assert result.exit_code == 2
-    assert "not found on PATH" in result.output and "unverified" in result.output
+    out = " ".join(result.output.split())  # undo the console's line wrapping
+    assert "not found on PATH" in out and "(adapter status: verified:" in out
+    assert not (tmp_path / "out" / "results.jsonl").exists()  # nothing started
+
+
+def test_broken_codex_sandbox_stops_the_run(
+    tmp_path: Path, endpoints_txt: Path
+) -> None:
+    """Where Codex's sandbox cannot start (no user namespaces, as on Aurora)
+    every command fails while Codex exits 0, so the run must not start."""
+    bundle = tmp_path / "toy"
+    shutil.copytree(TOY, bundle)
+    manifest = yaml.safe_load((bundle / "task.yaml").read_text())
+    del manifest["harness_options"]  # the default sandbox: workspace-write
+    (bundle / "task.yaml").write_text(yaml.safe_dump(manifest))
+    codex = tmp_path / "codex"
+    codex.write_text(
+        '#!/bin/sh\ncase "$1" in --version) echo "codex-cli 0.0.0" ;;\n'
+        "sandbox) echo 'bwrap: Creating new namespace failed' >&2; exit 1 ;; esac\n"
+    )
+    codex.chmod(0o755)
+    result = cli.invoke(
+        app,
+        [
+            "swarm",
+            "run",
+            "--bundle",
+            str(bundle),
+            "--items",
+            str(TOY / "items.jsonl"),
+            "--out",
+            str(tmp_path / "out"),
+            "--endpoints",
+            str(endpoints_txt),
+            "--harness",
+            "codex",
+            "--harness-bin",
+            str(codex),
+            "--model",
+            "m",
+            "--no-preflight",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "sandbox cannot run commands" in result.output
+    assert not (tmp_path / "out" / "results.jsonl").exists()  # nothing started
+
+
+def test_hermes_allowlist_it_would_widen_stops_the_run(
+    tmp_path: Path, endpoints_txt: Path, fake_harness: str
+) -> None:
+    """Hermes grants Read only with all of its `file` toolset (write_file,
+    patch): such a task must not start, and says how to allow it."""
+    bundle = tmp_path / "toy"
+    shutil.copytree(TOY, bundle)
+    manifest = yaml.safe_load((bundle / "task.yaml").read_text())
+    manifest["agent"]["tools"] = ["Read"]
+    (bundle / "task.yaml").write_text(yaml.safe_dump(manifest))
+    args = [
+        "swarm",
+        "run",
+        "--bundle",
+        str(bundle),
+        "--items",
+        str(TOY / "items.jsonl"),
+        "--out",
+        str(tmp_path / "out"),
+        "--endpoints",
+        str(endpoints_txt),
+        "--harness",
+        "hermes",
+        "--harness-bin",
+        fake_harness,
+        "--model",
+        "m",
+        "--no-preflight",
+    ]
+    result = cli.invoke(app, args)
+    assert result.exit_code == 2
+    output = " ".join(result.output.split())  # undo the console's line wrapping
+    assert "write_file (Write), patch (Edit)" in output
+    assert "harness_options.hermes.allow_broader_toolsets" in output
     assert not (tmp_path / "out" / "results.jsonl").exists()  # nothing started
 
 
@@ -518,6 +604,23 @@ def test_output_headroom_check(caplog: pytest.LogCaptureFixture) -> None:
     )
 
 
+def test_pi_fits_its_output_to_the_context(caplog: pytest.LogCaptureFixture) -> None:
+    """Pi lowers each call's max_tokens to the room the prompt leaves in the
+    context window it is given (the endpoint's max_model_len), so its
+    ceiling (16384 by default) is no fixed request: an 8192-token endpoint
+    is usable."""
+    import logging
+
+    from exaforge.swarm.harness import PiAdapter
+    from exaforge.swarm.placement.local import check_output_headroom
+
+    small = SwarmEndpoint("http://b:8000", "m", max_model_len=8192)
+    with caplog.at_level(logging.WARNING):
+        check_output_headroom(PiAdapter(), [small], 6000)
+        check_output_headroom(PiAdapter(max_output_tokens=65536), [small], None)
+    assert caplog.records == []
+
+
 def test_claude_code_max_tokens_beyond_the_context_stops_the_run(
     tmp_path: Path,
     endpoints_txt: Path,
@@ -540,12 +643,11 @@ def test_claude_code_max_tokens_beyond_the_context_stops_the_run(
     assert "max_output_tokens" in " ".join(result.output.split())
 
     # Lowering max_output_tokens in the bundle fixes it.
-    import shutil
-
     bundle = tmp_path / "toy"
     shutil.copytree(TOY, bundle)
-    with open(bundle / "task.yaml", "a") as fh:
-        fh.write("harness_options:\n  claude_code: {max_output_tokens: 4096}\n")
+    manifest = yaml.safe_load((bundle / "task.yaml").read_text())
+    manifest["harness_options"]["claude_code"] = {"max_output_tokens": 4096}
+    (bundle / "task.yaml").write_text(yaml.safe_dump(manifest))
     result = cli.invoke(
         app,
         [

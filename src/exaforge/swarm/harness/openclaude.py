@@ -46,7 +46,8 @@ class OpenClaudeAdapter(HarnessAdapter):
     default_binary = "openclaude"
     verification = (
         "verified: headless tool loop against vLLM gpt-oss-120b on Aurora "
-        "(journal 2026-11-04 and 2026-11-06)"
+        "(journal 2026-11-04 and 2026-11-06); toy swarm 8/8 against Ergo "
+        "(jobs 9159014, 9159674, 9159732)"
     )
     install_hint = "Install with `npm install -g @gitlawb/openclaude`."
 

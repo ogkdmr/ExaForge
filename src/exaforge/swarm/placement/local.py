@@ -160,15 +160,19 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
 
 
 def check_layout(job: SwarmJob, bundle_dir: Path) -> None:
-    """``--out`` and ``--workdir-root`` may lie inside the bundle (they are
-    then left out of its hash) but must not be the bundle or contain it:
-    the hash would cover no bundle file, so task changes would go unseen."""
+    """``--out`` and ``--workdir-root`` must lie outside the bundle, with no
+    overlap either way: everything in a bundle is part of its hash, so run
+    output or scratch inside it would change the hash, and leaving them out
+    could hide task files kept there."""
     bundle = Path(bundle_dir).resolve()
     for flag, value in (("--out", job.out_dir), ("--workdir-root", job.workdir_root)):
-        if value is not None and bundle.is_relative_to(Path(value).resolve()):
+        if value is None:
+            continue
+        path = Path(value).resolve()
+        if path.is_relative_to(bundle) or bundle.is_relative_to(path):
             raise SwarmSetupError(
-                f"{flag} must not be the bundle directory or contain it ({value} vs "
-                f"bundle {bundle}); use a directory outside the bundle, or inside it"
+                f"{flag} must lie outside the bundle directory ({value} overlaps "
+                f"bundle {bundle})"
             )
 
 
@@ -190,13 +194,10 @@ def job_identity(
     if task.manifest.output.schema_file is not None:
         used.append(resolve_bundle_path(bundle, task.manifest.output.schema_file))
     outside = [p for p in used if not p.resolve().is_relative_to(bundle)]
-    exclude = [Path(job.out_dir)] + (
-        [Path(job.workdir_root)] if job.workdir_root else []
-    )
     return {
         "task": task.name,
         "bundle": str(bundle),
-        "bundle_sha256": bundle_sha256(bundle, outside, exclude),
+        "bundle_sha256": bundle_sha256(bundle, outside),
         "items": str(Path(job.items).resolve()),
         "items_sha256": file_sha256(Path(job.items)),
         "harness": job.harness,

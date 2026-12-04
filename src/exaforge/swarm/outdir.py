@@ -137,32 +137,18 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def bundle_sha256(
-    bundle_dir: Path, extra_files: Iterable[Path] = (), exclude: Iterable[Path] = ()
-) -> str:
+def bundle_sha256(bundle_dir: Path, extra_files: Iterable[Path] = ()) -> str:
     """Hash of a task bundle: the relative path and content of every file
-    in it (``__pycache__``, ``*.pyc`` and ``.git`` skipped, and any
-    *exclude* directory, such as an output directory inside the bundle),
-    plus *extra_files* it uses from elsewhere (a template or schema).
-
-    An *exclude* directory that is the bundle or contains it would leave
-    nothing to hash, and is refused with ``ValueError``.
-    """
+    in it (``__pycache__``, ``*.pyc`` and ``.git`` skipped), plus
+    *extra_files* it uses from elsewhere (a template or schema).  Run
+    output and scratch never live inside a bundle (the CLI refuses it), so
+    nothing else is left out."""
     root = Path(bundle_dir).resolve()
-    skipped = [Path(p).resolve() for p in exclude]
-    for directory in skipped:
-        if root.is_relative_to(directory):
-            raise ValueError(
-                f"cannot hash bundle {root}: the excluded directory {directory} "
-                "is the bundle or contains the bundle"
-            )
     files = []
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.suffix == ".pyc":
             continue
         if {"__pycache__", ".git"} & set(path.relative_to(root).parts):
-            continue
-        if any(path.is_relative_to(d) for d in skipped):
             continue
         files.append((str(path.relative_to(root)), path))
     files += sorted((str(Path(p).resolve()), Path(p)) for p in extra_files)

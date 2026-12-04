@@ -134,49 +134,64 @@ def test_bundle_hash(tmp_path: Path) -> None:
     first = bundle_sha256(b)
     (b / "__pycache__").mkdir()
     (b / "__pycache__" / "task.cpython-312.pyc").write_bytes(b"junk")
-    (b / "out").mkdir()
-    (b / "out" / "results.jsonl").write_text("{}\n")
-    assert bundle_sha256(b, exclude=[b / "out"]) == first
+    assert bundle_sha256(b) == first
     (b / "prompt.md").write_text("hello")
-    assert bundle_sha256(b, exclude=[b / "out"]) != first
+    assert bundle_sha256(b) != first
     outside = tmp_path / "template.md"
     outside.write_text("x")
     assert bundle_sha256(b, [outside]) != bundle_sha256(b)
 
 
-def test_out_dir_inside_the_bundle_still_resumes(
-    tmp_path: Path, fake_harness: str
+@pytest.mark.parametrize("flag", ["--out", "--workdir-root"])
+def test_out_or_scratch_inside_the_bundle_is_refused(
+    tmp_path: Path, fake_harness: str, flag: str
 ) -> None:
+    """Review follow-up: an output or scratch dir inside the bundle was left
+    out of the hash, together with any task file kept there (here the
+    prompt itself), so changing it reused old results."""
     bundle = tmp_path / "bundle"
     shutil.copytree(TOY, bundle, ignore=shutil.ignore_patterns("__pycache__"))
+    inside = bundle / "out"
+    inside.mkdir()
+    (bundle / "prompt.md").rename(inside / "prompt.md")
+    manifest = (
+        (bundle / "task.yaml")
+        .read_text()
+        .replace("template: prompt.md", "template: out/prompt.md")
+    )
+    (bundle / "task.yaml").write_text(manifest)
     endpoints = tmp_path / "endpoints.txt"
     endpoints.write_text("node1:8000\n")
-    args = [
-        "swarm",
-        "run",
-        "--bundle",
-        str(bundle),
-        "--items",
-        str(bundle / "items.jsonl"),
-        "--endpoints",
-        str(endpoints),
-        "--harness",
-        "openclaude",
-        "--model",
-        "m",
-        "--harness-bin",
-        fake_harness,
-        "--no-preflight",
-        "--limit",
-        "1",
-        "--out",
-        str(bundle / "out"),
-        "--workdir-root",
-        str(tmp_path / "work"),
-    ]
-    assert cli.invoke(app, args).exit_code == 0
-    again = cli.invoke(app, args)
-    assert again.exit_code == 0, again.output
+    paths = {"--out": str(tmp_path / "out"), "--workdir-root": str(tmp_path / "work")}
+    paths[flag] = str(inside)
+    result = cli.invoke(
+        app,
+        [
+            "swarm",
+            "run",
+            "--bundle",
+            str(bundle),
+            "--items",
+            str(bundle / "items.jsonl"),
+            "--endpoints",
+            str(endpoints),
+            "--harness",
+            "openclaude",
+            "--model",
+            "m",
+            "--harness-bin",
+            fake_harness,
+            "--no-preflight",
+            "--limit",
+            "1",
+            "--out",
+            paths["--out"],
+            "--workdir-root",
+            paths["--workdir-root"],
+        ],
+    )
+    assert result.exit_code == 2, result.output
+    assert f"{flag} must lie outside the bundle directory" in text(result)
 
 
 @pytest.mark.parametrize("flag", ["--out", "--workdir-root"])
@@ -219,20 +234,7 @@ def test_out_or_scratch_containing_the_bundle_is_refused(
         ],
     )
     assert result.exit_code == 2, result.output
-    assert f"{flag} must not be the bundle directory or contain it" in text(result)
-
-
-def test_bundle_hash_refuses_an_exclusion_that_covers_the_bundle(
-    tmp_path: Path,
-) -> None:
-    from exaforge.swarm.outdir import bundle_sha256
-
-    b = tmp_path / "b"
-    b.mkdir()
-    (b / "task.yaml").write_text("name: t\n")
-    for covering in (b, tmp_path):
-        with pytest.raises(ValueError, match="contains the bundle"):
-            bundle_sha256(b, exclude=[covering])
+    assert f"{flag} must lie outside the bundle directory" in text(result)
 
 
 def test_manifest_and_summary_stay_readable_under_umask_0777(

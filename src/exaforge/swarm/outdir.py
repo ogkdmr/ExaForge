@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from exaforge.swarm.private import FILE_MODE, write_private_atomic
+from exaforge.swarm.private import FILE_MODE, open_nofollow, write_private_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,7 @@ class OutputDirLock:
         self._fd: int | None = None
 
     def __enter__(self) -> OutputDirLock:
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, FILE_MODE)
+        fd = open_nofollow(self.path, os.O_RDWR | os.O_CREAT)
         try:
             os.fchmod(fd, FILE_MODE)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -171,6 +171,8 @@ def check_resume(
     differs."""
     out_dir = Path(out_dir)
     manifest = out_dir / MANIFEST_FILE
+    if manifest.is_symlink():
+        raise PermissionError(f"{manifest} is a symbolic link; refusing to follow it")
     if manifest.is_file():
         recorded = json.loads(manifest.read_text(encoding="utf-8"))
         changed = [

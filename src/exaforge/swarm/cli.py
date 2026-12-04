@@ -153,7 +153,12 @@ def run(
 
     try:
         summary = get_placement(job.placement).run(job)
-    except (SwarmSetupError, OutputDirError, NotImplementedError) as exc:
+    except (
+        SwarmSetupError,
+        OutputDirError,
+        PermissionError,
+        NotImplementedError,
+    ) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(2) from None
     except (KeyboardInterrupt, asyncio.CancelledError):

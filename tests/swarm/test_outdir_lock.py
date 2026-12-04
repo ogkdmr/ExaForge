@@ -94,3 +94,36 @@ async def test_no_flock_support_warns_and_runs(
     await runner_for(tmp_path, echo_bundle, fake_harness, out).run([echo_item("a")])
     assert [r["id"] for r in read_jsonl(out / "results.jsonl")] == ["a"]
     assert "not prevented" in caplog.text
+
+
+@pytest.mark.parametrize("name", [".lock", "results.jsonl", "quarantine.jsonl"])
+async def test_a_planted_symlink_is_not_followed(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str, name: str
+) -> None:
+    """Review follow-up: an existing .lock symlink was followed and its
+    target truncated; results files opened for append the same way."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious\n")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / name).symlink_to(victim)
+    with pytest.raises(PermissionError, match="symbolic link"):
+        await runner_for(tmp_path, echo_bundle, fake_harness, out).run([echo_item("a")])
+    assert victim.read_text() == "precious\n"
+
+
+def test_a_lock_file_of_another_user_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import exaforge.swarm.outdir as outdir
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / ".lock").write_text("")
+    real = os.getuid()
+    monkeypatch.setattr(outdir.os, "getuid", lambda: real + 1)
+    with (
+        pytest.raises(PermissionError, match="not a regular file of yours"),
+        outdir.OutputDirLock(out),
+    ):
+        pass

@@ -12,7 +12,9 @@ and refused if another user owns it (say, a pre-created scratch root in
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
+import stat
 import tempfile
 from pathlib import Path
 from typing import IO, Any
@@ -21,9 +23,33 @@ DIR_MODE = 0o700
 FILE_MODE = 0o600
 
 _FLAGS = {
-    "w": os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+    "w": os.O_WRONLY | os.O_CREAT,  # truncated only once the file is checked
     "a": os.O_WRONLY | os.O_CREAT | os.O_APPEND,
 }
+
+
+def open_nofollow(path: Path, flags: int, mode: int = FILE_MODE) -> int:
+    """``os.open`` that never follows a symlink at *path* and accepts only a
+    regular file owned by this user: a planted link (to a file the runner
+    can write) must not be appended to or truncated."""
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW, mode)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(
+                f"{path} is a symbolic link; refusing to follow it"
+            ) from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise PermissionError(
+                f"{path} is not a regular file of yours; refusing to write to it"
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def private_dir(path: Path) -> Path:
@@ -51,9 +77,11 @@ def private_dir(path: Path) -> Path:
 def private_open(path: Path, mode: str = "a", encoding: str = "utf-8") -> IO[Any]:
     """``open`` for writing (``"w"``, ``"a"``, ``"wb"``, ``"ab"``) that
     creates the file as ``0600`` and tightens an existing one."""
-    fd = os.open(path, _FLAGS[mode.replace("b", "")], FILE_MODE)
+    fd = open_nofollow(path, _FLAGS[mode.replace("b", "")])
     try:
         os.fchmod(fd, FILE_MODE)
+        if mode.startswith("w"):
+            os.ftruncate(fd, 0)
         if "b" in mode:
             return os.fdopen(fd, mode)
         return os.fdopen(fd, mode, encoding=encoding)

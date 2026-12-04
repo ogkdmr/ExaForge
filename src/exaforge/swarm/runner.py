@@ -57,6 +57,7 @@ from exaforge.swarm.harness.base import (
 from exaforge.swarm.harness.streams import STDERR_FILE, STDOUT_FILE
 from exaforge.swarm.outdir import OutputDirLock, claim_output_dir
 from exaforge.swarm.private import (
+    open_nofollow,
     private_dir,
     private_open,
     write_private,
@@ -777,7 +778,7 @@ def repair_jsonl_tail(path: Path) -> Path | None:
     """
     if not path.is_file():
         return None
-    with open(path, "rb+") as fh:
+    with os.fdopen(open_nofollow(path, os.O_RDWR), "rb+") as fh:
         size = fh.seek(0, os.SEEK_END)
         if size == 0:
             return None

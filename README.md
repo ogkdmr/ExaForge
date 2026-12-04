@@ -349,7 +349,8 @@ ExaForge talks to any OpenAI-compatible endpoint, and Aegis launches them.
 Per-model launch settings live in `configs/aegis_configs/`. For example,
 `ergo.yaml` and `ergo_16.yaml` run Amazon Ergo as one TP=4 x PP=3 instance per
 node, using the per-model Aegis fields (`pipeline_parallel_size`, `env`, `numa`,
-`prewarm`, ...) of the Aegis `ergo-support` branch.
+`prewarm`, ...) and the multi-target weight staging (`stage_dirs`) of Aegis
+e8704d5 or later, the version pinned in `pyproject.toml`.
 
 Without Aegis, `scripts/spike_vllm_multinode.pbs` starts the same servers from the
 ALCF `frameworks` module, then checks them: time to healthy, tool calls on every

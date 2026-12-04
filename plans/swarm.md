@@ -274,3 +274,8 @@ Worktree `~/wt/exaforge-ergo`, branch `ergo-backend` off main `1a2dd19`, draft P
   - On Lustre, the lock protects across nodes only with the `flock` mount option (`localflock` is per node; `noflock` falls back to the warning).
   - `--force-resume` overwrites the manifest's identity; per-run history stays in `job-<run_id>.yaml`.
   - Codex's `--output-last-message` file is still read whole (the agent's answer, bounded by model output).
+- **Follow-up after the review of #26** (6e0434e, 65f9065, f415a4a; each regression test failed on the code before its fix):
+  - an `--out`/`--workdir-root` that *is* the bundle or contains it is refused before hashing (the exclusion would have hashed no bundle file);
+  - the manifest and `summary.json` are written with `write_private_atomic`, because `mkstemp`'s `0600` is still filtered by the umask and became `0000` under `0777`, which broke the next resume;
+  - the identity now also holds the resolved harness executable and its `--version`, and the effective `timeout_s`, `max_tokens` and `env_passthrough` names. A harness upgraded in place therefore needs `--force-resume`; scheduling knobs and endpoints stay out.
+  - Tests: 506 pass, 2 opt-in skipped.

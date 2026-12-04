@@ -54,6 +54,9 @@ IDENTITY_FIELDS = (
     "env_passthrough",
 )
 
+#: What the manifest's history records for every job identity it saw.
+PROVENANCE_FIELDS = (*IDENTITY_FIELDS, "harness_version")
+
 #: flock errors meaning "not supported here" rather than "held".
 _UNSUPPORTED = {errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL}
 
@@ -209,16 +212,38 @@ def check_resume(
     return changed
 
 
+def _provenance(identity: dict[str, Any]) -> dict[str, Any]:
+    return {field: identity.get(field) for field in PROVENANCE_FIELDS}
+
+
 def record_manifest(out_dir: Path, identity: dict[str, Any], *, forced: bool) -> None:
-    """Write *identity* as the directory's ``run_manifest.json``."""
+    """Write *identity* as the directory's ``run_manifest.json``.
+
+    Its top level is the identity the next run is compared with.  Earlier
+    identities are kept: ``history`` gains an entry whenever the identity
+    (or the harness version) changes or a run is forced, and ``forced``
+    stays true once any run mixed in another job's results.
+    """
+    path = Path(out_dir) / MANIFEST_FILE
+    previous: dict[str, Any] = {}
+    if path.is_file() and not path.is_symlink():
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    history = list(previous.get("history") or [])
+    if previous and not history:  # a manifest from before the history
+        history.append(
+            {**_provenance(previous), "recorded_at": previous.get("updated_at")}
+        )
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    entry = {**_provenance(identity), "recorded_at": now, "forced": forced}
+    if forced or not history or _provenance(history[-1]) != _provenance(identity):
+        history.append(entry)
     record = {
         **identity,
-        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "forced": forced,
+        "updated_at": now,
+        "forced": forced or bool(previous.get("forced")),
+        "history": history,
     }
-    write_private_atomic(
-        Path(out_dir) / MANIFEST_FILE, json.dumps(record, indent=2) + "\n"
-    )
+    write_private_atomic(path, json.dumps(record, indent=2) + "\n")
 
 
 def claim_output_dir(

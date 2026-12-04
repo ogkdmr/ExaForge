@@ -377,3 +377,25 @@ def test_bundle_hash_refuses_symlinked_directories(tmp_path: Path) -> None:
     (b / "lib").symlink_to(tmp_path / "lib", target_is_directory=True)
     with pytest.raises(ValueError, match="symlinked directory"):
         bundle_sha256(b)
+
+
+def test_a_forced_resume_keeps_the_history(job) -> None:
+    """Review follow-up: forcing B onto A's directory replaced A's manifest,
+    and a later plain resume of B reset forced, hiding that A's results are
+    still there."""
+    from exaforge.swarm.outdir import file_sha256
+
+    assert job().exit_code == 0  # job A
+    items_a = file_sha256(job.items)
+    with open(job.items, "a") as fh:
+        fh.write('{"id": "toy-009", "word": "extra"}\n')
+    items_b = file_sha256(job.items)
+    assert job("--force-resume").exit_code == 0  # B, mixed into A's directory
+    assert job().exit_code == 0  # B again, no force needed
+    manifest = json.loads((job.out / "run_manifest.json").read_text())
+    assert manifest["items_sha256"] == items_b  # resumes compare against B
+    assert manifest["forced"] is True  # sticky: the directory stays mixed
+    history = manifest["history"]
+    assert [h["items_sha256"] for h in history] == [items_a, items_b]
+    assert [h["forced"] for h in history] == [False, True]
+    assert all(h["recorded_at"] for h in history)

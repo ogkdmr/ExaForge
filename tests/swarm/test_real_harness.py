@@ -176,6 +176,9 @@ def test_real_harness_runs_the_toy_task(
     assert len(results) == 4, read_jsonl(out / "quarantine.jsonl")
     assert read_jsonl(out / "quarantine.jsonl") == []
     assert all(r["status"] == "ok" and r["model"] == MODEL for r in results)
+    if harness != "openclaude":  # it reports no usage (see its adapter)
+        # The adapter read the CLI's own accounting (Hermes: state.db).
+        assert all(r["usage"] and r["usage"]["total_tokens"] for r in results)
     calls = [
         r for r in requests if r["method"] == "POST" and r["path"].startswith("/v1/")
     ]

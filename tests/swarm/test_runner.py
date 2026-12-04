@@ -314,13 +314,19 @@ async def test_invalid_answer_keeps_what_was_parsed(
     assert record["answer"] == '{"unexpected": true}'
 
 
+@pytest.mark.parametrize(
+    "adapter",
+    [OpenClaudeAdapter, ClaudeCodeAdapter, CodexAdapter, PiAdapter, HermesAdapter],
+)
 async def test_token_budget(
-    tmp_path: Path, echo_bundle: Path, fake_harness: str
+    tmp_path: Path, echo_bundle: Path, fake_harness: str, adapter: type
 ) -> None:
+    """Each adapter's usage reaches the budget check (Hermes's from the
+    fake's state.db, whose sessions table has the columns Hermes's has)."""
     runner = make_runner(
         tmp_path,
         echo_bundle,
-        OpenClaudeAdapter(fake_harness),
+        adapter(fake_harness),
         max_tokens=10_000,
         max_retries=2,
     )

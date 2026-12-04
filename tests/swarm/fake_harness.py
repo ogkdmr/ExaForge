@@ -163,10 +163,10 @@ def emit_hermes(
     home = os.environ["HERMES_HOME"]
     content, finish = final if final is not None else (text, "stop")
     con = sqlite3.connect(os.path.join(home, "state.db"))
-    con.execute(
+    con.execute(  # the sessions columns of Hermes 0.19 that the adapter reads
         "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, input_tokens INT,"
-        " output_tokens INT, cache_read_tokens INT, api_call_count INT,"
-        " tool_call_count INT)"
+        " output_tokens INT, cache_read_tokens INT, cache_write_tokens INT,"
+        " api_call_count INT, tool_call_count INT, end_reason TEXT)"
     )
     con.execute(  # the columns Hermes 0.19's messages table has and the adapter reads
         "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id TEXT,"
@@ -174,7 +174,7 @@ def emit_hermes(
         " active INTEGER NOT NULL DEFAULT 1)"
     )
     con.execute(
-        "INSERT INTO sessions VALUES (?, ?, ?, 0, 2, 1)",
+        "INSERT INTO sessions VALUES (?, ?, ?, 0, 0, 2, 1, NULL)",
         ("fake-session", usage[0], usage[1]),
     )
     con.execute(

@@ -10,11 +10,12 @@ run goes ahead with a warning.
 
 **Job identity.**  ``<out>/run_manifest.json`` records which job the
 directory holds (:data:`IDENTITY_FIELDS`): the task bundle's hash, the
-items file's hash, the harness, its resolved executable and version, the
-served model, and the effective ``timeout_s``, ``max_tokens`` and
-``env_passthrough`` (plus, for provenance only, the endpoints, which change
-with every allocation).  A run resumes the directory, reusing its
-completed IDs, only if those match; ``--force-resume`` overrides.
+items file's hash, the harness and its resolved executable, the served
+model, and the effective ``timeout_s``, ``max_tokens`` and
+``env_passthrough``.  A run resumes the directory, reusing its completed
+IDs, only if those match; ``--force-resume`` overrides.  The harness
+version is recorded and a change is warned about, not refused; the
+endpoints, which change with every allocation, are recorded only.
 """
 
 from __future__ import annotations
@@ -39,15 +40,16 @@ LOCK_FILE = ".lock"
 MANIFEST_FILE = "run_manifest.json"
 
 #: What must match for a run to resume an output directory: what the agents
-#: run (task bundle, items, harness executable and version, model) and the
-#: settings that change how they run or how their answers are judged.
-#: Scheduling knobs (-k, retries, --limit) and the endpoints are left out.
+#: run (task bundle, items, harness executable, model) and the settings that
+#: change how they run or how their answers are judged.  Scheduling knobs
+#: (-k, retries, --limit) and the endpoints are left out, and so is the
+#: harness version: harnesses update themselves (Claude Code does), so a new
+#: version is recorded and warned about instead of refused.
 IDENTITY_FIELDS = (
     "bundle_sha256",
     "items_sha256",
     "harness",
     "harness_binary",
-    "harness_version",
     "model",
     "timeout_s",
     "max_tokens",
@@ -229,6 +231,17 @@ def record_manifest(out_dir: Path, identity: dict[str, Any], *, forced: bool) ->
     previous: dict[str, Any] = {}
     if path.is_file() and not path.is_symlink():
         previous = json.loads(path.read_text(encoding="utf-8"))
+    old_version, new_version = (
+        previous.get("harness_version"),
+        identity.get("harness_version"),
+    )
+    if previous and old_version != new_version:
+        logger.warning(
+            "harness version changed from %r to %r: %s now holds results of both",
+            old_version,
+            new_version,
+            out_dir,
+        )
     history = list(previous.get("history") or [])
     if previous and not history:  # a manifest from before the history
         history.append(

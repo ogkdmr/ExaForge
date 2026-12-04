@@ -291,9 +291,12 @@ def test_a_different_harness_binary_is_refused(
     assert result.exit_code == 2 and "harness_binary" in text(result)
 
 
-def test_a_new_harness_version_is_refused(
-    job, fake_harness: str, tmp_path: Path
+def test_a_new_harness_version_is_recorded_and_warned_not_refused(
+    job, fake_harness: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """A harness that updates itself (Claude Code does) must not block a
+    resume: the new version is recorded and warned about.  A different
+    executable is still refused (test_a_different_harness_binary_is_refused)."""
     version = tmp_path / "version.txt"
     version.write_text("1.0")
     launcher = tmp_path / "bin" / "versioned-harness"
@@ -306,9 +309,16 @@ def test_a_new_harness_version_is_refused(
     assert job("--harness-bin", str(launcher)).exit_code == 0
     version.write_text("2.0")  # upgraded in place
     result = job("--harness-bin", str(launcher))
-    assert result.exit_code == 2 and "harness_version" in text(result)
+    assert result.exit_code == 0, result.output
+    assert "harness version changed" in caplog.text
+    assert "fake-harness 1.0" in caplog.text and "fake-harness 2.0" in caplog.text
     manifest = json.loads((job.out / "run_manifest.json").read_text())
-    assert manifest["harness_version"] == "fake-harness 1.0"
+    assert manifest["harness_version"] == "fake-harness 2.0"
+    assert [h["harness_version"] for h in manifest["history"]] == [
+        "fake-harness 1.0",
+        "fake-harness 2.0",
+    ]
+    assert manifest["forced"] is False  # not a different job
 
 
 def test_scheduling_settings_do_not_change_the_job(job) -> None:

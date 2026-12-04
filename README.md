@@ -164,7 +164,7 @@ if that leaves no room for a prompt.
 **Output** (`--out`): `results.jsonl` (validated results), `quarantine.jsonl`
 (everything else, with the raw output), `summary.json`, `monitor.jsonl` and
 `job-<run_id>.yaml`. Re-running the same command resumes the same
-job (bundle, items, harness executable and version, model, timeout, token
+job (bundle, items, harness executable, model, timeout, token
 budget and passthrough names must match, see `run_manifest.json`;
 `--force-resume` overrides): finished items are
 skipped and quarantined ones run again. Token budgets are checked when an

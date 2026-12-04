@@ -1,23 +1,42 @@
 """A loopback stand-in for a vLLM endpoint, for smoke-testing the real
 harness CLIs (see test_real_harness.py).
 
-Serves ``/health``, ``/v1/models``, ``/metrics``, the OpenAI
-``/v1/chat/completions`` and Anthropic ``/v1/messages`` routes (streaming
-and not).  For a toy_echo prompt (``Item:``/``Word:`` lines) it first
-calls the Bash tool with the toy's command, then answers with the toy JSON
-built from the tool's output, so a correct answer proves the tool ran.
-Every request is recorded in :attr:`MockEndpoint.requests`.
+Serves ``/health``, ``/v1/models``, ``/metrics``, and the model routes the
+harnesses use, streaming and not: OpenAI ``/v1/chat/completions``
+(OpenClaude, Pi, Hermes), OpenAI ``/v1/responses`` (Codex) and Anthropic
+``/v1/messages`` (Claude Code).
+
+For a toy_echo prompt (``Item:``/``Word:`` lines) it first calls the
+request's shell tool (``Bash``, ``bash``, ``exec_command``, ``terminal``,
+...; arguments shaped from the tool's schema) with the toy's command, then
+answers with the toy JSON built from the tool's output, so a correct
+answer proves the tool ran.  A ``Run: <command>`` line in the prompt
+replaces the toy's command (tests use it to look inside the agent's
+shell).  A request that offers no shell tool (a harness's title or
+summary call) gets a short text answer.  Like vLLM,
+streamed chat completions carry usage only when ``stream_options``
+asks for it.  Every request is recorded in :attr:`MockEndpoint.requests`.
+:class:`DenyProxy` stands in for the facility proxy and records whatever a
+harness tries to send anywhere else.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import socketserver
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 MODEL = "mock-model"
+#: What /v1/models reports, as vLLM does (the Ergo preset serves 65536).
+MAX_MODEL_LEN = 65536
+
+#: Shell tools of the harnesses, by the name they declare to the model.
+SHELL_TOOLS = ("Bash", "bash", "exec_command", "shell", "shell_command", "terminal")
+
+USAGE = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
 
 
 def _text_of(messages: list[dict[str, Any]]) -> str:
@@ -31,21 +50,67 @@ def _text_of(messages: list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
+def _output_text(raw: Any) -> str:
+    """A tool result as the command's output: unwraps content-part lists,
+    JSON envelopes (``{"output": ...}``) and Codex's ``Output:`` header."""
+    if isinstance(raw, list):
+        raw = "".join(p.get("text", "") for p in raw if isinstance(p, dict))
+    text = str(raw or "")
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        obj = None
+    if isinstance(obj, dict):
+        for key in ("output", "stdout", "content"):
+            if isinstance(obj.get(key), str):
+                return obj[key].strip()
+    if "Output:\n" in text:
+        text = text.split("Output:\n", 1)[1]
+    return text.strip()
+
+
+def _tool_spec(tool: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """``(name, JSON schema)`` of a tool in any of the three API formats."""
+    if isinstance(tool.get("function"), dict):  # chat completions
+        fn = tool["function"]
+        return fn.get("name", ""), fn.get("parameters") or {}
+    schema = tool.get("parameters") or tool.get("input_schema") or {}
+    return tool.get("name", ""), schema
+
+
+def _shell_call(tools: list[dict[str, Any]], command: str) -> tuple[str, dict] | None:
+    """The shell tool among *tools* and its arguments for *command*."""
+    for tool in tools:
+        name, schema = _tool_spec(tool)
+        if name not in SHELL_TOOLS:
+            continue
+        props = schema.get("properties") or {}
+        if "cmd" in props:
+            return name, {"cmd": command}
+        if props.get("command", {}).get("type") == "array":
+            return name, {"command": ["bash", "-lc", command]}
+        return name, {"command": command}
+    return None
+
+
 def _plan(
-    messages: list[dict[str, Any]], tool_output: str | None
-) -> tuple[str | None, str]:
-    """(Bash command to call, or None) and the final answer text."""
+    messages: list[dict[str, Any]], tool_output: str | None, tools: list[dict]
+) -> tuple[tuple[str, dict] | None, str]:
+    """(shell tool call to make, or None) and the final answer text."""
     text = _text_of(messages)
     word = re.search(r"^Word: (\S+)", text, re.M)
     item = re.search(r"^Item: (\S+)", text, re.M)
     if not (word and item):
         return None, "mock: no toy prompt found"
     if tool_output is None:
-        return f"printf '%s' '{word.group(1)}' | rev", ""
+        run = re.search(r"^Run: (.+)$", text, re.M)  # a test's own command
+        command = run.group(1) if run else f"printf '%s' '{word.group(1)}' | rev"
+        call = _shell_call(tools, command)
+        return (call, "") if call else (None, "mock: no shell tool offered")
     answer = {
         "id": item.group(1),
         "word": word.group(1),
-        "reversed": tool_output.strip(),
+        "reversed": tool_output,
         "length": len(word.group(1)),
     }
     return None, json.dumps(answer)
@@ -83,8 +148,11 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.record("GET", self.path, dict(self.headers), {})
         if self.path.startswith("/health"):
             self._json({})
+        elif self.path == "/version":  # as vLLM answers it
+            self._json({"version": "0.0.0-mock"})
         elif self.path.startswith("/v1/models"):
-            self._json({"object": "list", "data": [{"id": MODEL, "object": "model"}]})
+            card = {"id": MODEL, "object": "model", "max_model_len": MAX_MODEL_LEN}
+            self._json({"object": "list", "data": [card]})
         elif self.path.startswith("/metrics"):
             data = (
                 b'vllm:kv_cache_usage_perc{engine="0"} 0.1\n'
@@ -108,6 +176,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._anthropic(body)
         elif self.path.startswith("/v1/chat/completions"):
             self._openai(body)
+        elif self.path.startswith("/v1/responses"):
+            self._responses(body)
         else:
             self._json({"error": "not found"}, 404)
 
@@ -120,21 +190,14 @@ class _Handler(BaseHTTPRequestHandler):
                 else []
             ):
                 if isinstance(block, dict) and block.get("type") == "tool_result":
-                    content = block.get("content")
-                    tool_output = (
-                        content
-                        if isinstance(content, str)
-                        else _text_of([{"content": content or []}])
-                    )
-        command, answer = _plan(body.get("messages", []), tool_output)
-        if command:
+                    tool_output = _output_text(block.get("content"))
+        call, answer = _plan(
+            body.get("messages", []), tool_output, body.get("tools", [])
+        )
+        if call:
+            name, args = call
             blocks = [
-                {
-                    "type": "tool_use",
-                    "id": "toolu_1",
-                    "name": "Bash",
-                    "input": {"command": command, "description": "reverse the word"},
-                }
+                {"type": "tool_use", "id": "toolu_1", "name": name, "input": args}
             ]
             stop = "tool_use"
         else:
@@ -197,20 +260,23 @@ class _Handler(BaseHTTPRequestHandler):
         tool_output = None
         for message in body.get("messages", []):
             if message.get("role") == "tool":
-                content = message.get("content")
-                tool_output = (
-                    content if isinstance(content, str) else _text_of([message])
-                )
-        command, answer = _plan(body.get("messages", []), tool_output)
-        call = {
-            "id": "call_1",
-            "type": "function",
-            "function": {"name": "Bash", "arguments": json.dumps({"command": command})},
-        }
+                tool_output = _output_text(message.get("content"))
+        call, answer = _plan(
+            body.get("messages", []), tool_output, body.get("tools", [])
+        )
+        tool_call = (
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": call[0], "arguments": json.dumps(call[1])},
+            }
+            if call
+            else None
+        )
         if not body.get("stream"):
             msg = (
-                {"role": "assistant", "content": None, "tool_calls": [call]}
-                if command
+                {"role": "assistant", "content": None, "tool_calls": [tool_call]}
+                if tool_call
                 else {"role": "assistant", "content": answer}
             )
             self._json(
@@ -222,14 +288,10 @@ class _Handler(BaseHTTPRequestHandler):
                         {
                             "index": 0,
                             "message": msg,
-                            "finish_reason": "tool_calls" if command else "stop",
+                            "finish_reason": "tool_calls" if tool_call else "stop",
                         }
                     ],
-                    "usage": {
-                        "prompt_tokens": 100,
-                        "completion_tokens": 20,
-                        "total_tokens": 120,
-                    },
+                    "usage": USAGE,
                 }
             )
             return
@@ -245,35 +307,118 @@ class _Handler(BaseHTTPRequestHandler):
                 }
             )
 
-        if command:
-            chunk(
-                {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "index": 0,
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {"name": "Bash", "arguments": ""},
-                        }
-                    ],
-                }
-            )
-            chunk(
-                {
-                    "tool_calls": [
-                        {
-                            "index": 0,
-                            "function": {"arguments": call["function"]["arguments"]},
-                        }
-                    ]
-                }
-            )
+        if tool_call:
+            first = dict(tool_call, function={"name": call[0], "arguments": ""})
+            chunk({"role": "assistant", "tool_calls": [dict(first, index=0)]})
+            arguments = tool_call["function"]["arguments"]
+            chunk({"tool_calls": [{"index": 0, "function": {"arguments": arguments}}]})
             chunk({}, "tool_calls")
         else:
             chunk({"role": "assistant", "content": answer})
             chunk({}, "stop")
+        if (body.get("stream_options") or {}).get("include_usage"):
+            self._sse(
+                {
+                    "id": "c1",
+                    "object": "chat.completion.chunk",
+                    "model": body.get("model"),
+                    "choices": [],
+                    "usage": USAGE,
+                }
+            )
         self._sse("[DONE]")
+
+    def _responses(self, body: dict[str, Any]) -> None:
+        """The OpenAI Responses API, as Codex uses it (``input`` items in,
+        ``output`` items out; SSE events when streaming)."""
+        items = body.get("input")
+        if isinstance(items, str):
+            items = [{"type": "message", "role": "user", "content": items}]
+        tool_output = None
+        for item in items or []:
+            if item.get("type") == "function_call_output":
+                tool_output = _output_text(item.get("output"))
+        messages = [i for i in items or [] if i.get("type", "message") == "message"]
+        call, answer = _plan(messages, tool_output, body.get("tools", []))
+        if call:
+            out: dict[str, Any] = {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": call[0],
+                "arguments": json.dumps(call[1]),
+                "status": "completed",
+            }
+        else:
+            out = {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": answer, "annotations": []}],
+            }
+        response = {
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 0,
+            "model": body.get("model"),
+            "status": "completed",
+            "output": [out],
+            "usage": {
+                "input_tokens": 100,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 20,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 120,
+            },
+        }
+        if not body.get("stream"):
+            self._json(response)
+            return
+        self._sse_start()
+        seq = iter(range(1000))
+
+        def event(kind: str, **fields: Any) -> None:
+            self._sse({"type": kind, "sequence_number": next(seq), **fields}, kind)
+
+        pending = dict(response, status="in_progress", output=[], usage=None)
+        event("response.created", response=pending)
+        event("response.in_progress", response=pending)
+        where = {"item_id": out["id"], "output_index": 0}
+        if call:
+            event(
+                "response.output_item.added",
+                output_index=0,
+                item=dict(out, arguments="", status="in_progress"),
+            )
+            event(
+                "response.function_call_arguments.delta",
+                **where,
+                delta=out["arguments"],
+            )
+            event(
+                "response.function_call_arguments.done",
+                **where,
+                arguments=out["arguments"],
+            )
+        else:
+            part = {"type": "output_text", "text": "", "annotations": []}
+            event(
+                "response.output_item.added",
+                output_index=0,
+                item=dict(out, content=[], status="in_progress"),
+            )
+            event("response.content_part.added", **where, content_index=0, part=part)
+            event("response.output_text.delta", **where, content_index=0, delta=answer)
+            event("response.output_text.done", **where, content_index=0, text=answer)
+            event(
+                "response.content_part.done",
+                **where,
+                content_index=0,
+                part=dict(part, text=answer),
+            )
+        event("response.output_item.done", output_index=0, item=out)
+        event("response.completed", response=response)
 
 
 class _Server(ThreadingHTTPServer):
@@ -287,6 +432,7 @@ class _Server(ThreadingHTTPServer):
     def record(
         self, method: str, path: str, headers: dict[str, str], body: Any
     ) -> None:
+        tools = [_tool_spec(t)[0] or t.get("type") for t in body.get("tools", [])]
         with self._lock:
             self.requests.append(
                 {
@@ -295,12 +441,43 @@ class _Server(ThreadingHTTPServer):
                     "headers": headers,
                     "model": body.get("model"),
                     "max_tokens": body.get("max_tokens"),
-                    "tools": [
-                        t.get("name") or t.get("function", {}).get("name")
-                        for t in body.get("tools", [])
-                    ],
+                    "tools": tools,
+                    "tool_types": [t.get("type") for t in body.get("tools", [])],
+                    "body": body,
                 }
             )
+
+
+class _ProxyHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        line = self.rfile.readline(4096).decode("latin1").strip()
+        with self.server.lock:  # type: ignore[attr-defined]
+            self.server.lines.append(line)  # type: ignore[attr-defined]
+        self.wfile.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+
+
+class DenyProxy:
+    """``with DenyProxy() as proxy:`` an HTTP(S) proxy on ``proxy.url`` that
+    refuses every request and records its request line (``CONNECT host:443
+    ...``) in :attr:`requests`: anything a harness sends past ``no_proxy``."""
+
+    def __enter__(self) -> DenyProxy:
+        self._server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _ProxyHandler)
+        self._server.daemon_threads = True
+        self._server.lines = []  # type: ignore[attr-defined]
+        self._server.lock = threading.Lock()  # type: ignore[attr-defined]
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    @property
+    def requests(self) -> list[str]:
+        with self._server.lock:  # type: ignore[attr-defined]
+            return list(self._server.lines)  # type: ignore[attr-defined]
 
 
 class MockEndpoint:

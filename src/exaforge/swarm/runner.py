@@ -1,9 +1,17 @@
 """Per-node agent runner.
 
 :class:`AgentRunner` runs one agent per work item, up to K at once.  Each
-agent is a harness subprocess in a fresh process group (session) with its
-own workdir (prompt, stdout, stderr, isolated home) under node-local
-temporary storage.  Per attempt the runner:
+agent is a harness subprocess in a fresh process group (session) with a
+workdir of its own per attempt, under node-local temporary storage::
+
+    <root>/<run id>/<item key>/attempt<N>/   the workdir (all 0700, files 0600)
+        _runner/stdout.txt, stderr.txt      the runner's capture
+        work/                               the agent's cwd, empty at the start
+        prompt.txt, home/, <config dir>     the adapter's files
+
+The agent's cwd holds only what the agent puts there: whatever it writes,
+moves or deletes in it, the capture and the adapter's files are not
+touched.  Per attempt the runner:
 
 1. waits for the scheduler to admit the agent to an endpoint (KV budget),
 2. starts the harness with the prompt on stdin,
@@ -47,6 +55,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from exaforge.swarm.harness.base import (
+    AGENT_CWD,
     MARKER_ENV,
     AgentTask,
     HarnessAdapter,
@@ -54,7 +63,12 @@ from exaforge.swarm.harness.base import (
     HarnessResult,
     check_env_passthrough,
 )
-from exaforge.swarm.harness.streams import STDERR_FILE, STDOUT_FILE
+from exaforge.swarm.harness.streams import (
+    RUNNER_DIR,
+    STDERR_FILE,
+    STDOUT_FILE,
+    capture_file,
+)
 from exaforge.swarm.outdir import OutputDirLock, claim_output_dir
 from exaforge.swarm.private import (
     open_nofollow,
@@ -85,6 +99,11 @@ _READ_LIMIT = 16 << 20
 #: in uninterruptible I/O (e.g. on a hung filesystem) only dies once the I/O
 #: returns; the runner must not hang with it.
 _REAP_TIMEOUT_S = 30.0
+#: Raw inside a JSON string, but line breaks to str.splitlines() and other
+#: Unicode-aware line readers: written as \u escapes (see jsonl_line).
+_LINE_BREAK_ESCAPES = str.maketrans(
+    {"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}
+)
 
 
 @dataclass
@@ -281,8 +300,8 @@ class AgentRunner:
         # The default root has a predictable name in a shared directory, so
         # it is checked for ownership and tightened before use.
         self._shared_root = None if workdir_root else root
-        # Absolute: harnesses run with their attempt dir as cwd, so a relative
-        # root would make every generated path resolve beneath it again.
+        # Absolute: harnesses run inside their attempt dir (in AGENT_CWD), so a
+        # relative root would make every generated path resolve beneath that.
         self.work_root = (root / self.run_id).resolve()
         self.on_progress = on_progress
         self.on_failure = on_failure
@@ -491,7 +510,11 @@ class AgentRunner:
         workdir = self.work_root / key / f"attempt{attempt_no}"
         assert workdir.is_absolute(), workdir
         shutil.rmtree(workdir, ignore_errors=True)
-        private_dir(workdir)
+        # The capture and the agent's cwd are directories of their own, so
+        # what the agent does in its cwd (./stdout.txt, rm -rf ./*) never
+        # reaches the capture or the adapter's files (issue #28).
+        for directory in (workdir, workdir / RUNNER_DIR, workdir / AGENT_CWD):
+            private_dir(directory)
         self._attempts += 1
         start = time.monotonic()
         stdout = stderr = ""
@@ -508,8 +531,10 @@ class AgentRunner:
             returncode, timed_out, start_error = await self._execute(
                 cmd, workdir, marker
             )
-            stdout, stdout_cut = _read_tail(workdir / STDOUT_FILE, _READ_LIMIT)
-            stderr, _ = _read_tail(workdir / STDERR_FILE, _MAX_STDERR)
+            stdout, stdout_cut = _read_tail(
+                capture_file(workdir, STDOUT_FILE), _READ_LIMIT
+            )
+            stderr, _ = _read_tail(capture_file(workdir, STDERR_FILE), _MAX_STDERR)
             if start_error is not None:
                 status, error = "failed", start_error
             elif timed_out:
@@ -559,8 +584,8 @@ class AgentRunner:
         """Run *cmd*; return ``(returncode, timed_out, start_error)``."""
         stdin_path = cmd.stdin_path or Path(os.devnull)
         with (
-            private_open(workdir / STDOUT_FILE, "wb") as out,
-            private_open(workdir / STDERR_FILE, "wb") as err,
+            private_open(capture_file(workdir, STDOUT_FILE), "wb") as out,
+            private_open(capture_file(workdir, STDERR_FILE), "wb") as err,
             open(stdin_path, "rb") as stdin,
         ):
             try:
@@ -569,7 +594,7 @@ class AgentRunner:
                     stdin=stdin,
                     stdout=out,
                     stderr=err,
-                    cwd=str(workdir),
+                    cwd=str(workdir / AGENT_CWD),
                     env=cmd.env,
                     start_new_session=True,
                 )
@@ -714,7 +739,7 @@ class AgentRunner:
     @staticmethod
     def _write(fh: IO[str] | None, record: dict[str, Any]) -> None:
         assert fh is not None, "output files are only open during run()"
-        fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        fh.write(jsonl_line(record))
         fh.flush()
 
     def _summary(
@@ -744,6 +769,17 @@ class AgentRunner:
             "workdir_root": str(self.work_root),
             "scheduler": self.scheduler.stats(),
         }
+
+
+def jsonl_line(record: dict[str, Any]) -> str:
+    """*record* as one line of ``results.jsonl`` or ``quarantine.jsonl``:
+    JSON with non-ASCII characters raw, so answers stay readable, except
+    U+0085, U+2028 and U+2029.  JSON allows those raw inside strings, which
+    is where an answer holds them, but readers that split on every Unicode
+    line break (``str.splitlines()``) cut the record there.  As ``\\u``
+    escapes they are the same JSON, one record per line to every reader."""
+    text = json.dumps(record, ensure_ascii=False, default=str)
+    return text.translate(_LINE_BREAK_ESCAPES) + "\n"
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float | None:

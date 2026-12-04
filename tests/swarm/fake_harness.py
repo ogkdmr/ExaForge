@@ -12,15 +12,20 @@ Mimics the output of the real CLIs, chosen by its arguments:
 * otherwise: one Claude-style ``{"type": "result", ...}`` object.
 
 ``--version`` prints a version line; ``<fake> sandbox ... -- <cmd>`` runs
-``<cmd>`` (Codex's sandbox probe).
+``<cmd>`` (Codex's sandbox probe).  Like the CLIs it writes UTF-8 and puts
+non-ASCII characters in its JSON raw, never as ``\\u`` escapes.
 
 Behaviour comes from the prompt (stdin, or ``--query=``):
 ``FAKE_MODE=<mode>`` with mode one of ``ok`` (default), ``sleep``
 (``FAKE_SLEEP=<seconds>`` first), ``hang``, ``crash``, ``malformed``,
 ``is_error``, ``invalid``, ``flaky`` (crash on the first call for this
 prompt; needs ``$FAKE_HARNESS_STATE``), ``orphan`` (leave a same-group
-child and a setsid child behind, then answer), ``big_usage`` and, for
-Hermes, ``reasoning_only`` (a reasoning box on stdout, no final answer).
+child and a setsid child behind, then answer), ``big_usage``,
+``separators`` (the answer's string holds U+0085, U+2028 and U+2029, which
+``str.splitlines()`` takes for line breaks), ``clobber`` (once it has
+printed its output, clear its working directory and leave its own
+``stdout.txt`` and ``stderr.txt`` there, as a careless agent might) and,
+for Hermes, ``reasoning_only`` (a reasoning box on stdout, no final answer).
 ``hang`` and ``orphan`` write their children's PIDs to ``fake_pids.txt``
 in the working directory.  With ``FAKE_NOISE=<bytes>`` it first writes
 that much junk to stdout; Codex- and Pi-style, ``FAKE_EARLY_USAGE=<n>``
@@ -31,17 +36,19 @@ example) the correct toy JSON; for ``ECHO=<w>`` the JSON ``{"echo": "<w>"}``.
 Like the real CLIs it fails without a usable ``HOME`` directory, and
 without its generated config (``$CODEX_HOME/config.toml``,
 ``<--agent-dir>/models.json``, ``$HERMES_HOME/config.yaml``).
-Every call writes ``fake_invocation.json`` (argv, cwd, prompt and the
-whole environment it got) to the working directory, and appends start/end
-lines to ``$FAKE_HARNESS_LOG`` if set.  The harness environment is
-allowlisted, so tests pass ``FAKE_HARNESS_LOG``/``FAKE_HARNESS_STATE``
-through with ``env_passthrough``.
+Every call writes ``fake_invocation.json`` (argv, cwd and what was in it
+at the start, prompt, and the whole environment it got) to the working
+directory, and appends start/end lines to ``$FAKE_HARNESS_LOG`` if set.
+The harness environment is allowlisted, so tests pass
+``FAKE_HARNESS_LOG``/``FAKE_HARNESS_STATE`` through with
+``env_passthrough``.
 """
 
 import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -53,6 +60,12 @@ def log(event):
     if path:
         with open(path, "a") as fh:
             fh.write(f"{event} {time.time():.6f} {os.getpid()}\n")
+
+
+def print_json(obj):
+    """One JSON line on stdout, as the real CLIs write it: non-ASCII raw
+    (Node's JSON.stringify, Rust's serde_json), never as \\u escapes."""
+    print(json.dumps(obj, ensure_ascii=False))
 
 
 def style_of(argv):
@@ -84,6 +97,10 @@ def config_problem(argv, style):
     return None if os.path.isfile(path) else f"no config at {path!r}"
 
 
+#: Plain characters inside a JSON string, but line breaks to str.splitlines().
+SEPARATORS = "\x85\u2028\u2029"
+
+
 def answer_for(prompt):
     item, word = (
         re.search(r"^Item: (\S+)", prompt, re.M),
@@ -105,17 +122,17 @@ def sleeper(new_session):
 
 def emit_codex(argv, text, usage, is_error):
     out = argv[argv.index("--output-last-message") + 1]
-    print(json.dumps({"type": "thread.started", "thread_id": "fake-thread"}))
-    print(json.dumps({"type": "turn.started"}))
+    print_json({"type": "thread.started", "thread_id": "fake-thread"})
+    print_json({"type": "turn.started"})
     if is_error:
-        print(json.dumps({"type": "turn.failed", "error": {"message": text}}))
+        print_json({"type": "turn.failed", "error": {"message": text}})
         return 1
     item = {"id": "item_0", "type": "agent_message", "text": text}
-    print(json.dumps({"type": "item.completed", "item": item}))
-    with open(out, "w") as fh:
+    print_json({"type": "item.completed", "item": item})
+    with open(out, "w", encoding="utf-8") as fh:
         fh.write(text)
     u = {"input_tokens": usage[0], "cached_input_tokens": 0, "output_tokens": usage[1]}
-    print(json.dumps({"type": "turn.completed", "usage": u}))
+    print_json({"type": "turn.completed", "usage": u})
     return 0
 
 
@@ -142,7 +159,7 @@ def emit_pi(text, usage, is_error):
         {"type": "agent_end", "messages": [message], "willRetry": False},
         {"type": "agent_settled", "aborted": False},
     ):
-        print(json.dumps(event))
+        print_json(event)
     return 0  # like Pi: JSON mode exits 0 even when the run failed
 
 
@@ -214,11 +231,26 @@ def emit_claude(text, usage, is_error):
             "output_tokens": usage[1],
         },
     }
-    print(json.dumps(envelope))
+    print_json(envelope)
     return 1 if is_error else 0
 
 
-def emit(argv, style, text, usage, is_error=False):
+def clobber():
+    """A careless agent, after the harness printed its output: it clears its
+    working directory (``rm -rf ./*``) and leaves files of its own named like
+    the runner's capture.  Had the runner kept its capture there, nothing of
+    the harness's output would be left in it."""
+    for entry in os.scandir("."):
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.unlink(entry.path)
+    for name in ("stdout.txt", "stderr.txt"):
+        with open(name, "w") as fh:
+            fh.write(f"the agent's own {name}\n")
+
+
+def emit(argv, style, text, usage, is_error=False, then=None):
     if style == "codex":
         code = emit_codex(argv, text, usage, is_error)
     elif style == "pi":
@@ -228,10 +260,15 @@ def emit(argv, style, text, usage, is_error=False):
     else:
         code = emit_claude(text, usage, is_error)
     sys.stdout.flush()
+    sys.stderr.flush()
+    if then is not None:
+        then()  # after the output is in the files
     sys.exit(code)
 
 
 def main():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")  # as the CLIs, whatever the locale
     argv = sys.argv
     if "--version" in argv:
         print("fake-harness 0.0.1")
@@ -242,11 +279,13 @@ def main():
     style = style_of(argv)
     prompt = prompt_of(argv, style)
     log("start")
+    cwd_entries = sorted(os.listdir("."))
     with open("fake_invocation.json", "w") as fh:
         json.dump(
             {
                 "argv": argv,
                 "cwd": os.getcwd(),
+                "cwd_entries": cwd_entries,
                 "prompt": prompt,
                 "env": dict(os.environ),
             },
@@ -266,17 +305,17 @@ def main():
         n = int(early.group(1))
         if style == "codex":
             u = {"input_tokens": n, "cached_input_tokens": 0, "output_tokens": n}
-            print(json.dumps({"type": "turn.completed", "usage": u}))
+            print_json({"type": "turn.completed", "usage": u})
         else:
             u = {"input": n, "output": n, "cacheRead": 0, "cacheWrite": 0}
             message = {"role": "assistant", "content": [], "usage": u}
-            print(json.dumps({"type": "message_end", "message": message}))
+            print_json({"type": "message_end", "message": message})
     if "FAKE_EARLY_FAILURE=1" in prompt and style == "codex":
         failed = {"type": "turn.failed", "error": {"message": "early failure"}}
-        print(json.dumps(failed))
+        print_json(failed)
     elif "FAKE_EARLY_FAILURE=1" in prompt and style == "pi":
         failed = {"type": "auto_retry_end", "success": False, "finalError": "early"}
-        print(json.dumps(failed))
+        print_json(failed)
     noise = int((re.search(r"FAKE_NOISE=(\d+)", prompt) or [None, "0"])[1])
     if noise:  # a chatty agent: this many bytes of stdout before the result
         line = "noise from a chatty agent\n"
@@ -303,6 +342,10 @@ def main():
             emit(argv, style, "API Error: 500 simulated", usage, is_error=True)
         elif mode == "invalid":
             answer = json.dumps({"unexpected": True})
+        elif mode == "separators":
+            echo = answer_for(prompt).get("echo", "")
+            separated = echo + "".join(sep + echo for sep in SEPARATORS)
+            answer = json.dumps({"echo": separated}, ensure_ascii=False)
         elif mode == "flaky":
             state = os.environ["FAKE_HARNESS_STATE"]
             marker = os.path.join(state, hashlib.sha1(prompt.encode()).hexdigest())
@@ -319,7 +362,7 @@ def main():
         elif mode == "reasoning_only" and style == "hermes":
             # Seen with Ergo: the last turn was reasoning only, no answer.
             sys.exit(emit_hermes(REASONING_BOX, usage, False, final=("", "stop")))
-        emit(argv, style, answer, usage)
+        emit(argv, style, answer, usage, then=clobber if mode == "clobber" else None)
     finally:
         log("end")
 

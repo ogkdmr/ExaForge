@@ -136,10 +136,11 @@ Each agent gets a default-deny environment: only `PATH`, locale, `TZ`, `TERM`,
 `TMPDIR`, user and proxy variables are inherited, plus any names listed in the
 bundle's `agent.env_passthrough` or with `--env-passthrough NAME`. Tokens such
 as `HF_TOKEN` are never passed by default. On top of that it gets explicit
-endpoint settings, its own empty home in a per-agent workdir, the prompt on
-stdin, and the endpoint host added to `no_proxy` (harnesses honour
-`HTTPS_PROXY`, and the facility proxy cannot reach the endpoints). Agents still
-run with your file-system permissions; see the security model in
+endpoint settings, its own empty home and working directory in a per-agent
+workdir, the prompt on stdin, and the endpoint host added to `no_proxy`
+(harnesses honour `HTTPS_PROXY`, and the facility proxy cannot reach the
+endpoints). Agents still run with your file-system permissions; see the
+security model in
 [docs/writing-a-task.md](docs/writing-a-task.md#security-model).
 
 **Endpoints** (`--endpoints`): a plain Aegis endpoints file (one `host:port`

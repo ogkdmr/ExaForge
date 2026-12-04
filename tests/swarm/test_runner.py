@@ -21,12 +21,20 @@ from exaforge.swarm.harness import (
     OpenClaudeAdapter,
     PiAdapter,
 )
+from exaforge.swarm.harness.base import AGENT_CWD
+from exaforge.swarm.harness.streams import (
+    RUNNER_DIR,
+    STDERR_FILE,
+    STDOUT_FILE,
+    capture_file,
+)
 from exaforge.swarm.runner import (
     MARKER_ENV,
     AgentRunner,
     BadLine,
     RunnerConfig,
     item_key,
+    jsonl_line,
     load_done_ids,
     read_items,
 )
@@ -42,6 +50,13 @@ from tests.swarm.helpers import (
 )
 
 ENDPOINT = "http://node1.hsn.example:8000"
+ALL_ADAPTERS = [
+    OpenClaudeAdapter,
+    ClaudeCodeAdapter,
+    CodexAdapter,
+    PiAdapter,
+    HermesAdapter,
+]
 
 
 def make_runner(
@@ -523,6 +538,89 @@ async def test_codex_output_through_the_runner(
     assert record["usage"]["total_tokens"] == 1234
 
 
+@pytest.mark.parametrize("adapter", ALL_ADAPTERS)
+async def test_the_agent_cannot_clobber_the_capture(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str, adapter: type
+) -> None:
+    """Issue #28: the agent's cwd was the attempt's workdir, where the runner
+    captured stdout.txt and stderr.txt and the adapters kept their files.
+    An agent that cleared its cwd and wrote its own stdout.txt and
+    stderr.txt there left the runner nothing of the harness's output: every
+    attempt ended malformed.  Its own files are left alone too."""
+    runner = make_runner(
+        tmp_path, echo_bundle, adapter(fake_harness), max_retries=0, keep_workdirs=True
+    )
+    await runner.run([echo_item("c1", mode="clobber")])
+    results, quarantine = outputs(runner)
+    assert quarantine == [], quarantine[0]["reason"] if quarantine else None
+    (record,) = results
+    assert record["result"] == {"echo": "w-c1"}
+    assert record["usage"]["total_tokens"] == 1234  # the accounting is intact
+    workdir = Path(record["attempt_log"][0]["workdir"])
+    cwd = workdir / AGENT_CWD
+    assert sorted(p.name for p in cwd.iterdir()) == ["stderr.txt", "stdout.txt"]
+    assert (cwd / "stdout.txt").read_text() == "the agent's own stdout.txt\n"
+    assert "the agent's own" not in capture_file(workdir).read_text()
+
+
+@pytest.mark.parametrize("adapter", ALL_ADAPTERS)
+async def test_line_separators_in_the_answer(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str, adapter: type
+) -> None:
+    """Issue #28: the CLIs write non-ASCII raw in their JSON, so an answer
+    can carry U+0085, U+2028 and U+2029, which str.splitlines() takes for
+    line breaks.  Claude-style output (OpenClaude, Claude Code) was then
+    unparseable, and every attempt ended malformed."""
+    runner = make_runner(tmp_path, echo_bundle, adapter(fake_harness), max_retries=0)
+    await runner.run([echo_item("s1", mode="separators")])
+    results, quarantine = outputs(runner)
+    assert quarantine == [], quarantine[0]["reason"] if quarantine else None
+    word = "w-s1"
+    expected = word + "".join(sep + word for sep in "\x85\u2028\u2029")
+    assert results[0]["result"] == {"echo": expected}
+    # Review of #31: one record, one line, also to str.splitlines().
+    text = (runner.out_dir / "results.jsonl").read_text(encoding="utf-8")
+    assert len(text.splitlines()) == 1
+
+
+def test_jsonl_lines_escape_unicode_line_breaks() -> None:
+    """Review of #31: the runner wrote U+0085, U+2028 and U+2029 raw, valid
+    inside JSON strings but line breaks to str.splitlines(), so readers that
+    split that way (exaforge merge did) cut the record into fragments."""
+    record = {
+        "answer": "a\x85b\u2028c\u2029d",
+        "key\u2028": ["\u2029"],
+        "other": "caf\u00e9 \U0001f9ea",
+    }
+    line = jsonl_line(record)
+    assert line.endswith("\n") and len(line.splitlines()) == 1
+    assert not set("\x85\u2028\u2029") & set(line)
+    assert json.loads(line) == record
+    assert "caf\u00e9 \U0001f9ea" in line  # the rest stays readable
+
+
+async def test_quarantine_lines_escape_unicode_line_breaks(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    """A quarantined record also carries the raw stdout tail and the answer:
+    one line to str.splitlines() too, and the same record once decoded."""
+    runner = make_runner(
+        tmp_path,
+        echo_bundle,
+        OpenClaudeAdapter(fake_harness),
+        max_tokens=1000,  # the fake reports 1234
+    )
+    await runner.run([echo_item("q1", mode="separators")])
+    text = (runner.out_dir / "quarantine.jsonl").read_text(encoding="utf-8")
+    (line,) = text.splitlines()
+    record = json.loads(line)
+    assert record["status"] == "budget_exceeded"
+    word = "w-q1"
+    separated = word + "".join(sep + word for sep in "\x85\u2028\u2029")
+    assert json.loads(record["answer"]) == {"echo": separated}
+    assert separated in record["stdout"]  # the harness's own JSON, raw
+
+
 SECRETS = {
     "HF_TOKEN": "hf_secret_value",
     "GH_TOKEN": "ghp_secret_value",
@@ -534,8 +632,9 @@ SECRETS = {
 
 
 def seen_by_fake(record: dict) -> dict:
+    """What the fake recorded at its start, in its cwd (the agent's)."""
     workdir = Path(record["attempt_log"][0]["workdir"])
-    return json.loads((workdir / "fake_invocation.json").read_text())
+    return json.loads((workdir / AGENT_CWD / "fake_invocation.json").read_text())
 
 
 @pytest.mark.parametrize(
@@ -596,9 +695,39 @@ async def test_the_process_sees_the_adapter_env(
     assert env["HOME"] == str(workdir / "home")
     assert env[MARKER_ENV] == f"{runner.run_id}/{item_key('e1')}/1"
     assert "node1.hsn.example" in env["no_proxy"].split(",")
-    assert seen["cwd"] == str(workdir)
+    assert seen["cwd"] == str(workdir / AGENT_CWD)
     assert "ECHO=w-e1" in seen["prompt"]  # delivered on stdin
     assert seen["argv"][-2:] == ["--tools", "Bash"]
+
+
+@pytest.mark.parametrize("adapter", ALL_ADAPTERS)
+async def test_the_agent_starts_in_an_empty_cwd_of_its_own(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str, adapter: type
+) -> None:
+    """The harness starts in the attempt's work/, empty: the runner's capture
+    and every file the adapter hands the harness (prompt, HOME, its config
+    directory, output files) lie beside it in the workdir, out of reach of
+    what the agent writes or deletes in its cwd."""
+    runner = make_runner(
+        tmp_path, echo_bundle, adapter(fake_harness), keep_workdirs=True
+    )
+    await runner.run([echo_item("e1")])
+    (record,), _ = outputs(runner)
+    assert record["status"] == "ok"
+    workdir = Path(record["attempt_log"][0]["workdir"])
+    seen = seen_by_fake(record)
+    assert seen["cwd"] == str(workdir / AGENT_CWD) and seen["cwd_entries"] == []
+    assert capture_file(workdir, STDOUT_FILE).stat().st_size > 0
+    assert capture_file(workdir, STDERR_FILE).is_file()
+    handed = [
+        v
+        for v in (*seen["env"].values(), *seen["argv"])
+        if Path(v).is_absolute() and Path(v).is_relative_to(workdir)
+    ]
+    assert seen["env"]["HOME"] in handed  # the check below sees the paths
+    cwd = workdir / AGENT_CWD  # itself handed as PWD, by the fake's /bin/sh
+    inside = [v for v in handed if Path(v).is_relative_to(cwd) and Path(v) != cwd]
+    assert inside == []
 
 
 async def test_bundle_and_run_passthrough_are_merged(
@@ -828,11 +957,17 @@ async def test_scratch_and_output_are_private(
         runner.work_root,
         workdir.parent,
         workdir,
+        workdir / RUNNER_DIR,
+        workdir / AGENT_CWD,
         workdir / "home",
     ):
         assert _mode(d) == 0o700, d
-    for name in ("prompt.txt", "stdout.txt", "stderr.txt"):
-        assert _mode(workdir / name) == 0o600, name
+    for path in (
+        workdir / "prompt.txt",
+        capture_file(workdir, STDOUT_FILE),
+        capture_file(workdir, STDERR_FILE),
+    ):
+        assert _mode(path) == 0o600, path
 
 
 @pytest.mark.parametrize(

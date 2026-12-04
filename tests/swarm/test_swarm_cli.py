@@ -12,8 +12,16 @@ import yaml
 from typer.testing import CliRunner
 
 from exaforge.cli import app
+from exaforge.config import JsonlReaderConfig
+from exaforge.readers import JsonlReader
+from exaforge.swarm.harness.base import AGENT_CWD
 from exaforge.swarm.scheduler import SwarmEndpoint
-from tests.swarm.helpers import marked_processes, read_jsonl
+from tests.swarm.helpers import (
+    echo_item,
+    marked_processes,
+    read_jsonl,
+    write_echo_bundle,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 TOY = REPO / "examples" / "toy_echo"
@@ -207,9 +215,65 @@ def test_env_passthrough_flag(
     assert job["env_passthrough"] == ["NCBI_API_KEY", "NOT_SET_HERE"]
     (record,) = read_jsonl(out / "results.jsonl")
     workdir = Path(record["attempt_log"][0]["workdir"])
-    env = json.loads((workdir / "fake_invocation.json").read_text())["env"]
+    env = json.loads((workdir / AGENT_CWD / "fake_invocation.json").read_text())["env"]
     assert env["NCBI_API_KEY"] == "wanted"
     assert "HF_TOKEN" not in env and "hf-secret" not in env.values()
+
+
+def test_unicode_line_breaks_survive_merge_and_the_reader(
+    tmp_path: Path, endpoints_txt: Path, fake_harness: str
+) -> None:
+    """Review of #31, end to end: answers holding U+0085, U+2028 and U+2029
+    are accepted; the run's results.jsonl must then come through `exaforge
+    merge` and the JSONL reader record for record, exactly."""
+    items = tmp_path / "items.jsonl"
+    items.write_text(
+        "".join(json.dumps(echo_item(i, mode="separators")) + "\n" for i in "ab")
+    )
+    out = tmp_path / "out"
+    result = cli.invoke(
+        app,
+        [
+            "swarm",
+            "run",
+            "--bundle",
+            str(write_echo_bundle(tmp_path)),
+            "--items",
+            str(items),
+            "--endpoints",
+            str(endpoints_txt),
+            "--harness",
+            "openclaude",
+            "--harness-bin",
+            fake_harness,
+            "--model",
+            "m",
+            "--no-preflight",
+            "--out",
+            str(out),
+            "--workdir-root",
+            str(tmp_path / "work"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    records = read_jsonl(out / "results.jsonl")
+    expected = sorted(
+        f"w-{i}" + "".join(sep + f"w-{i}" for sep in "\x85\u2028\u2029") for i in "ab"
+    )
+    assert sorted(r["result"]["echo"] for r in records) == expected
+
+    merged = tmp_path / "merged.jsonl"
+    result = cli.invoke(
+        app, ["merge", str(out), "--pattern", "results.jsonl", "--output", str(merged)]
+    )
+    assert result.exit_code == 0, result.output
+    assert merged.read_bytes() == (out / "results.jsonl").read_bytes()
+    assert read_jsonl(merged) == records
+
+    config = JsonlReaderConfig(input_dir=out, glob_patterns=["results.jsonl"])
+    read = JsonlReader(config).read()
+    assert [item.id for item in read] == [r["id"] for r in records]
+    assert [item.metadata["original_record"] for item in read] == records
 
 
 def test_env_passthrough_of_a_reserved_name_is_refused(
@@ -677,7 +741,7 @@ def test_claude_code_max_tokens_beyond_the_context_stops_the_run(
     assert result.exit_code == 0, result.output
     (record,) = read_jsonl(tmp_path / "out2" / "results.jsonl")
     workdir = Path(record["attempt_log"][0]["workdir"])
-    env = json.loads((workdir / "fake_invocation.json").read_text())["env"]
+    env = json.loads((workdir / AGENT_CWD / "fake_invocation.json").read_text())["env"]
     assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "4096"
 
 

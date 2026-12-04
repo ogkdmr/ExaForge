@@ -933,9 +933,21 @@ class TestHermes:
         assert "Teleport" in warning
 
 
-def _hermes_db(path: Path, **row: object) -> None:
+def _hermes_db(path: Path, final: tuple[str, str] | None = None, **row: object) -> None:
+    """A Hermes state.db with session s1 (and, if given, its last assistant
+    message: content and finish_reason)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(path)
+    if final is not None:
+        con.execute(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT,"
+            " role TEXT, content TEXT, finish_reason TEXT)"
+        )
+        con.execute(
+            "INSERT INTO messages (session_id, role, content, finish_reason)"
+            " VALUES ('s1', 'user', 'the prompt', NULL), ('s1', 'assistant', ?, ?)",
+            final,
+        )
     con.execute(
         "CREATE TABLE sessions (id TEXT PRIMARY KEY, input_tokens INT,"
         " output_tokens INT, cache_read_tokens INT, cache_write_tokens INT,"
@@ -972,6 +984,55 @@ class TestHermesParsing:
         assert (result.usage.input_tokens, result.usage.output_tokens) == (150, 20)
         assert result.num_turns == 2 and result.meta["tool_calls"] == 1
         assert result.meta["session_id"] == "s1"
+
+    def test_no_final_answer_fails(self, tmp_path: Path) -> None:
+        """Hermes exits 0 when the last turn gave no answer (Ergo: only
+        reasoning, shown as a box on stdout): a failure, retried."""
+        _hermes_db(tmp_path / "hermes_home" / "state.db", final=("", "stop"))
+        box = "\u250c\u2500 Reasoning \u2500\u2510\nthinking\n\u2514\u2500\u2518"
+        result = HermesAdapter().parse_result(0, box, "session_id: s1\n", tmp_path)
+        assert not result.ok and not result.malformed and result.answer is None
+        assert "no final answer" in result.error
+        empty = HermesAdapter().parse_result(0, "", "session_id: s9\n", tmp_path)
+        assert not empty.ok and "no final answer" in empty.error  # no state.db
+
+    def test_cut_off_answer_fails(self, tmp_path: Path) -> None:
+        """Exhausted truncation continuations: Hermes prints the partial
+        text and exits 0; its last message ended at the token limit."""
+        _hermes_db(tmp_path / "hermes_home" / "state.db", final=('{"a": ', "length"))
+        result = HermesAdapter().parse_result(0, '{"a": ', "session_id: s1\n", tmp_path)
+        assert not result.ok and "cut off at the output token limit" in result.error
+
+    @pytest.mark.parametrize(
+        "reason, ok",
+        [
+            ("text_response(finish_reason=stop)", True),
+            ("max_iterations_reached(90/90)", False),
+            ("empty_response_exhausted", False),
+            ("local_processing_error(boom with spaces)", False),
+        ],
+    )
+    def test_turn_exit_reason(self, tmp_path: Path, reason: str, ok: bool) -> None:
+        """Hermes logs why each turn ended; anything but a text response
+        (the iteration budget ran out, ...) is an incomplete run."""
+        _hermes_db(tmp_path / "hermes_home" / "state.db", final=("summary", "stop"))
+        log = tmp_path / "hermes_home" / "logs" / "agent.log"
+        log.parent.mkdir(parents=True)
+        log.write_text(
+            "2026-12-04 04:23:18,785 INFO [s0] agent.conversation_loop: Turn ended: "
+            "reason=text_response(finish_reason=stop) model=m api_calls=1/90 "
+            "budget=1/90 tool_turns=0 last_msg_role=assistant response_len=3 "
+            "session=s0\n"
+            f"2026-12-04 04:23:18,785 INFO [s1] agent.conversation_loop: Turn ended: "
+            f"reason={reason} model=m api_calls=90/90 budget=90/90 tool_turns=90 "
+            "last_msg_role=assistant response_len=7 session=s1\n"
+        )
+        result = HermesAdapter().parse_result(
+            0, "summary", "session_id: s1\n", tmp_path
+        )
+        assert result.ok is ok and result.meta["turn_exit_reason"] == reason
+        if not ok:
+            assert f"ended the turn early: {reason}" in result.error
 
     def test_answer_is_never_edited(self, tmp_path: Path) -> None:
         """-Q prints the session on stderr only, so a line of the answer

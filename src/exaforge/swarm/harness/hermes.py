@@ -25,6 +25,14 @@ What the mock showed, and why the settings are what they are:
   0 on success, 1 when the run failed (the error then replaces the answer
   on stdout).  Token usage, API calls and tool calls are read from the
   session's row in ``HERMES_HOME/state.db``.
+* Hermes also exits 0 when its last turn gave no answer (Ergo once
+  answered with reasoning only), when the answer stayed truncated after
+  four continuation attempts, or when the iteration budget ran out (it then
+  prints a summary).  So a run only succeeds if the session's last
+  assistant message in ``state.db`` has content and did not stop at the
+  token limit, and the turn-end reason Hermes logs in ``logs/agent.log``
+  is a text response; anything else is a failed attempt, which the runner
+  retries.
 * 0.19.0 has no ``--query-file``: the prompt is a command-line argument,
   so it must stay under Linux's 128 KiB per-argument limit, and other
   users on the node can read it with ``ps``.
@@ -129,6 +137,10 @@ MAX_ARG_BYTES = 131072
 
 _SESSION_ID = re.compile(r"^session_id:\s*(\S+)\s*$", re.M)
 _VERSION = re.compile(r"Hermes Agent v(\S+)")
+#: Hermes's own diagnostic at the end of each turn (logs/agent.log).
+_TURN_ENDED = re.compile(
+    r"Turn ended: reason=(?P<reason>.*?) model=.* session=(?P<session>\S+)\s*$", re.M
+)
 
 #: Fixed settings for every agent (see the module docstring).
 _SWARM_SETTINGS: dict[str, Any] = {
@@ -365,11 +377,33 @@ class HermesAdapter(HarnessAdapter):
                 meta["end_reason"] = row["end_reason"]
         if usage is not None and usage.total == 0:
             usage = None
-        ok = returncode == 0
+        # Hermes exits 0 unless the run "failed": also when the last turn
+        # gave no answer, the answer stayed truncated after its continuation
+        # attempts, or the iteration budget ran out.  Its own records say so.
+        problems: list[str] = []
+        final = _final_message(workdir / "hermes_home" / "state.db", session_id)
+        reason = _turn_exit_reason(
+            workdir / "hermes_home" / "logs" / "agent.log", session_id
+        )
+        if reason is not None:
+            meta["turn_exit_reason"] = reason
+        if final is not None and final.get("finish_reason") == "length":
+            problems.append("the answer was cut off at the output token limit")
+        elif not text or (
+            final is not None and not (final.get("content") or "").strip()
+        ):
+            problems.append("Hermes returned no final answer")
+        if reason is not None and not (
+            reason.startswith("text_response(") and "finish_reason=length" not in reason
+        ):
+            problems.append(f"Hermes ended the turn early: {reason}")
+        ok = returncode == 0 and not problems
         error = None
-        if not ok:
+        if returncode != 0:
             detail = text or stderr.strip()[-500:] or "no detail"
             error = f"harness reported failure (exit {returncode}): {detail}"[:1000]
+        elif problems:
+            error = f"incomplete Hermes run (exit 0): {'; '.join(problems)}"[:1000]
         return HarnessResult(
             ok=ok,
             answer=text if ok and text else None,
@@ -417,3 +451,40 @@ def _session_row(db: Path, session_id: str | None) -> dict[str, Any] | None:
     except sqlite3.Error:
         return None
     return dict(row) if row is not None else None
+
+
+def _final_message(db: Path, session_id: str) -> dict[str, Any] | None:
+    """The session's last assistant message (``content``, ``finish_reason``)
+    in Hermes's ``state.db``; ``None`` if there is none to read."""
+    if not db.is_file():
+        return None
+    try:
+        con = sqlite3.connect(str(db), timeout=5)
+        try:
+            con.row_factory = sqlite3.Row
+            row = con.execute(
+                "SELECT content, finish_reason FROM messages WHERE session_id = ?"
+                " AND role = 'assistant' ORDER BY id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    return dict(row) if row is not None else None
+
+
+def _turn_exit_reason(log: Path, session_id: str) -> str | None:
+    """Why Hermes says the session's (last) turn ended, from the diagnostic
+    it logs (``text_response(finish_reason=stop)``,
+    ``max_iterations_reached(90/90)``, ...); ``None`` if it logged none."""
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    found = [
+        m.group("reason")
+        for m in _TURN_ENDED.finditer(text)
+        if m.group("session") == session_id
+    ]
+    return found[-1] if found else None

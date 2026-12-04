@@ -14,11 +14,12 @@ answer proves the tool ran.  A ``Run: <command>`` line in the prompt
 replaces the toy's command (tests use it to look inside the agent's
 shell), ``Background: yes`` asks the tool to run it in the background
 where it can, and a ``Then: <command>`` line adds a second shell call
-whose output becomes the answer.  A request that offers no shell tool (a
-harness's title or
-summary call) gets a short text answer.  Like vLLM,
-streamed chat completions carry usage only when ``stream_options``
-asks for it.  Every request is recorded in :attr:`MockEndpoint.requests`.
+whose output becomes the answer.  ``Final: empty`` makes the final chat
+completion reasoning only, without an answer, and ``Final: truncated``
+cuts it off at the token limit.  A request that offers no shell tool (a
+harness's title or summary call) gets a short text answer.  Like vLLM,
+streamed chat completions carry usage only when ``stream_options`` asks
+for it.  Every request is recorded in :attr:`MockEndpoint.requests`.
 :class:`DenyProxy` stands in for the facility proxy and records whatever a
 harness tries to send anywhere else.
 """
@@ -293,11 +294,21 @@ class _Handler(BaseHTTPRequestHandler):
             if call
             else None
         )
+        final = re.search(
+            r"^Final: (empty|truncated)$", _text_of(body.get("messages", [])), re.M
+        )
+        finish = "tool_calls" if tool_call else "stop"
+        reasoning = None
+        if final and not tool_call and final.group(1) == "empty":
+            # Reasoning only, no answer (seen with Ergo), as vLLM sends it.
+            answer, reasoning = "", "The expected tool is likely terminal..."
+        elif final and not tool_call:  # cut off at the token limit, every time
+            answer, finish = answer[: len(answer) // 2], "length"
         if not body.get("stream"):
             msg = (
                 {"role": "assistant", "content": None, "tool_calls": [tool_call]}
                 if tool_call
-                else {"role": "assistant", "content": answer}
+                else {"role": "assistant", "content": answer, "reasoning": reasoning}
             )
             self._json(
                 {
@@ -308,7 +319,7 @@ class _Handler(BaseHTTPRequestHandler):
                         {
                             "index": 0,
                             "message": msg,
-                            "finish_reason": "tool_calls" if tool_call else "stop",
+                            "finish_reason": finish,
                         }
                     ],
                     "usage": USAGE,
@@ -334,8 +345,10 @@ class _Handler(BaseHTTPRequestHandler):
             chunk({"tool_calls": [{"index": 0, "function": {"arguments": arguments}}]})
             chunk({}, "tool_calls")
         else:
+            if reasoning:
+                chunk({"role": "assistant", "reasoning": reasoning})
             chunk({"role": "assistant", "content": answer})
-            chunk({}, "stop")
+            chunk({}, finish)
         if (body.get("stream_options") or {}).get("include_usage"):
             self._sse(
                 {

@@ -19,9 +19,10 @@ Behaviour comes from the prompt (stdin, or ``--query=``):
 (``FAKE_SLEEP=<seconds>`` first), ``hang``, ``crash``, ``malformed``,
 ``is_error``, ``invalid``, ``flaky`` (crash on the first call for this
 prompt; needs ``$FAKE_HARNESS_STATE``), ``orphan`` (leave a same-group
-child and a setsid child behind, then answer) and ``big_usage``.  ``hang``
-and ``orphan`` write their children's PIDs to ``fake_pids.txt`` in the
-working directory.
+child and a setsid child behind, then answer), ``big_usage`` and, for
+Hermes, ``reasoning_only`` (a reasoning box on stdout, no final answer).
+``hang`` and ``orphan`` write their children's PIDs to ``fake_pids.txt``
+in the working directory.
 
 The answer: for a prompt with ``Item: X`` and ``Word: Y`` lines (the toy
 example) the correct toy JSON; for ``ECHO=<w>`` the JSON ``{"echo": "<w>"}``.
@@ -143,19 +144,51 @@ def emit_pi(text, usage, is_error):
     return 0  # like Pi: JSON mode exits 0 even when the run failed
 
 
-def emit_hermes(text, usage, is_error):
-    con = sqlite3.connect(os.path.join(os.environ["HERMES_HOME"], "state.db"))
+REASONING_BOX = (
+    "\u250c\u2500 Reasoning \u2500\u2500\u2510\n"
+    "The expected tool is likely terminal, not a literal Bash namespace...\n"
+    "\u2514\u2500\u2500\u2500\u2500\u2518"
+)
+
+
+def emit_hermes(
+    text, usage, is_error, final=None, turn_end="text_response(finish_reason=stop)"
+):
+    """Like Hermes -Q: *text* on stdout, the session on stderr, and in
+    HERMES_HOME the session's usage and last assistant message (*final*:
+    content and finish_reason) in state.db and its turn-end diagnostic in
+    logs/agent.log."""
+    home = os.environ["HERMES_HOME"]
+    content, finish = final if final is not None else (text, "stop")
+    con = sqlite3.connect(os.path.join(home, "state.db"))
     con.execute(
         "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, input_tokens INT,"
         " output_tokens INT, cache_read_tokens INT, api_call_count INT,"
         " tool_call_count INT)"
     )
     con.execute(
+        "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id TEXT,"
+        " role TEXT, content TEXT, finish_reason TEXT)"
+    )
+    con.execute(
         "INSERT INTO sessions VALUES (?, ?, ?, 0, 2, 1)",
         ("fake-session", usage[0], usage[1]),
     )
+    con.execute(
+        "INSERT INTO messages (session_id, role, content, finish_reason)"
+        " VALUES ('fake-session', 'assistant', ?, ?)",
+        (content, finish),
+    )
     con.commit()
     con.close()
+    if turn_end:
+        os.makedirs(os.path.join(home, "logs"), exist_ok=True)
+        with open(os.path.join(home, "logs", "agent.log"), "a") as fh:
+            fh.write(
+                f"INFO agent.conversation_loop: Turn ended: reason={turn_end} "
+                "model=m api_calls=2/90 budget=2/90 tool_turns=1 "
+                "last_msg_role=assistant response_len=1 session=fake-session\n"
+            )
     print(text)
     sys.stderr.write("\nsession_id: fake-session\n")
     return 1 if is_error else 0
@@ -258,6 +291,9 @@ def main():
                 fh.write(" ".join(map(str, pids)))
         elif mode == "big_usage":
             usage = (900_000, 200_000)
+        elif mode == "reasoning_only" and style == "hermes":
+            # Seen with Ergo: the last turn was reasoning only, no answer.
+            sys.exit(emit_hermes(REASONING_BOX, usage, False, final=("", "stop")))
         emit(argv, style, answer, usage)
     finally:
         log("end")

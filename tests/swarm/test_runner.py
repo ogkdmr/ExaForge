@@ -17,6 +17,7 @@ from exaforge.swarm.harness import (
     ClaudeCodeAdapter,
     CodexAdapter,
     HarnessAdapter,
+    HermesAdapter,
     OpenClaudeAdapter,
 )
 from exaforge.swarm.runner import (
@@ -196,6 +197,23 @@ async def test_cancel_kills_every_agent(
     assert results == [] and quarantine == []  # unfinished items are redone on resume
     summary = json.loads((runner.out_dir / "summary.json").read_text())
     assert summary["interrupted"] is True
+
+
+async def test_hermes_without_a_final_answer_is_retried(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    """Seen with Ergo: Hermes's last turn was reasoning only, so stdout held
+    the reasoning box and no answer, and Hermes exited 0. That is a failed
+    attempt, retried, not an answer to validate (which would be final)."""
+    runner = make_runner(
+        tmp_path, echo_bundle, HermesAdapter(fake_harness), max_retries=1
+    )
+    await runner.run([echo_item("r1", mode="reasoning_only")])
+    results, quarantined = outputs(runner)
+    assert results == []
+    (record,) = quarantined
+    assert record["status"] == "failed" and record["attempts"] == 2, record
+    assert "no final answer" in record["reason"]
 
 
 async def test_workdirs_are_private(

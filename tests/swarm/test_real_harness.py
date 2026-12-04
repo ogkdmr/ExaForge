@@ -342,3 +342,31 @@ def test_detached_tool_children_are_swept(
     finally:  # never leave the sleeper behind, even when the test fails
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize(
+    "final, reason",
+    [
+        ("empty", "no final answer"),
+        ("truncated", "cut off at the output token limit"),
+    ],
+)
+def test_hermes_incomplete_runs_are_retried_failures(
+    tmp_path: Path, hostile_env: DenyProxy, final: str, reason: str
+) -> None:
+    """Hermes 0.19 exits 0 when its last turn gives no answer (seen with
+    Ergo: reasoning only) and when the answer stays cut off at the token
+    limit after its continuation attempts. Such a run is a failed attempt,
+    which the runner retries, not an answer for the task to judge."""
+    binary = find_binary("hermes")
+    if binary is None:
+        pytest.skip("hermes is not installed")
+    prompt = "# Incomplete run\nItem: {id}\nWord: {word}\nFinal: " + final + "\n"
+    bundle, items = probe_bundle(tmp_path, prompt, "hermes", binary, max_retries=1)
+    with MockEndpoint() as mock:
+        result = swarm_run(tmp_path, bundle, items, "hermes", binary, mock.port)
+    assert result.exit_code == 0, result.output
+    assert read_jsonl(tmp_path / "out" / "results.jsonl") == []
+    (record,) = read_jsonl(tmp_path / "out" / "quarantine.jsonl")
+    assert record["status"] == "failed" and record["attempts"] == 2, record
+    assert reason in record["reason"]

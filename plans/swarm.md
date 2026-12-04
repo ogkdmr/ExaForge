@@ -279,3 +279,12 @@ Worktree `~/wt/exaforge-ergo`, branch `ergo-backend` off main `1a2dd19`, draft P
   - the manifest and `summary.json` are written with `write_private_atomic`, because `mkstemp`'s `0600` is still filtered by the umask and became `0000` under `0777`, which broke the next resume;
   - the identity now also holds the resolved harness executable and its `--version`, and the effective `timeout_s`, `max_tokens` and `env_passthrough` names. A harness upgraded in place therefore needs `--force-resume`; scheduling knobs and endpoints stay out.
   - Tests: 506 pass, 2 opt-in skipped.
+- **Follow-up after round 2 of the review of #26** (9440352..93b32c6; each regression test failed on the code before its fix):
+  - **Layout** (9440352, e9fd1b3): `--out` and the effective scratch root, the `$TMPDIR` default included, must lie outside the bundle with no overlap either way. The hash-exclusion machinery is gone, so a task file kept under such a directory can no longer drop out of the hash.
+  - **Codex accounting** (b5dc512): the adapter streams the whole stdout file line by line (`harness/streams.py`, lines over 1 MiB skipped unheld) and keeps running totals. Usage or failure events before a long output now count, with bounded memory. *Rebase note:* this touches `codex.py`'s `parse_result`, which PR #25 rewrites.
+  - **Symlinks** (67d8d88, ce8fd65, 7b44b1b): output-dir files open with `O_NOFOLLOW` plus an `fstat` check for a regular file owned by the user, truncating only after the check. The lock, results, quarantine and the tail repair use this, and a symlinked manifest is refused. A bundle with a symlinked directory, and a symlinked default scratch root, are refused too.
+  - **Manifest provenance** (583e234): an append-only `history` of job identities; `forced` stays true once set.
+  - **Lock fd** (cf89ccc): closed, and the lock released, if writing the holder line fails.
+  - **Harness version** (93b32c6, decided with the coordinator): recorded and warned about on resume, not refused, since Claude Code updates itself. A different executable is still refused.
+  - **Process note:** a `$TMPDIR` in a double-quoted `git commit -m` was expanded by the shell, so e9fd1b3's message reads `/exaforge-swarm-$USER`; later messages go through `git commit -F`.
+  - Tests: 522 pass, 2 opt-in skipped.

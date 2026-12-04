@@ -19,7 +19,8 @@ the served model, and a dummy key read from :data:`KEY_ENV`.  Then::
 
 What the mock showed, and why the flags are what they are:
 
-* Piped stdin becomes the prompt; ``--mode json`` prints JSONL events
+* Piped stdin becomes the prompt; ``--mode json`` prints LF-framed JSONL
+  events
   (``message_end`` per message with ``usage`` and ``stopReason``,
   ``tool_execution_end``, ``agent_settled``).
 * A last assistant message without text (only thinking blocks) is a
@@ -191,8 +192,10 @@ class PiAdapter(HarnessAdapter):
         self, returncode: int, stdout: str, stderr: str, workdir: Path
     ) -> HarnessResult:
         events: list[dict[str, Any]] = []
-        for line in stdout.splitlines():
-            line = line.strip()
+        # Pi frames records with LF only. str.splitlines() would also split
+        # on U+2028/U+2029, which are valid inside JSON strings.
+        for line in stdout.split("\n"):
+            line = line.rstrip("\r")
             if not line.startswith("{"):
                 continue
             try:

@@ -685,7 +685,8 @@ class TestPi:
 
 
 def _pi_events(*events: dict) -> str:
-    return "\n".join(json.dumps(e) for e in events) + "\n"
+    """Pi's JSONL: one record per LF, non-ASCII raw (as JSON.stringify)."""
+    return "\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n"
 
 
 SETTLED = {"type": "agent_settled", "aborted": False}
@@ -724,6 +725,23 @@ class TestPiParsing:
         assert (result.usage.input_tokens, result.usage.output_tokens) == (300, 40)
         assert result.num_turns == 2
         assert result.meta["tool_calls"] == 1 and result.meta["session_id"] == "s1"
+
+    def test_lf_framing(self, tmp_path: Path) -> None:
+        """Pi frames JSONL with LF only; U+2028/U+2029 inside a JSON string
+        are not line breaks (str.splitlines() treats them as such, which
+        dropped the final message and kept an earlier one as the answer)."""
+        draft = _pi_message(
+            content=[
+                {"type": "text", "text": "draft"},
+                {"type": "toolCall", "name": "bash", "arguments": {}},
+            ],
+            stop="toolUse",
+        )
+        final_text = 'line one\u2028line two\u2029{"a": 1}'
+        out = _pi_events(draft, _pi_message(final_text), SETTLED)
+        assert "\u2028" in out  # json.dumps keeps them raw, as Pi does
+        result = PiAdapter().parse_result(0, out, "", tmp_path)
+        assert result.ok and result.answer == final_text
 
     def test_thinking_only_answer_fails(self, tmp_path: Path) -> None:
         """A last message with only thinking and stopReason "stop" carries no

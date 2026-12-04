@@ -52,29 +52,68 @@ def open_nofollow(path: Path, flags: int, mode: int = FILE_MODE) -> int:
     return fd
 
 
-def private_dir(path: Path, *, follow_symlinks: bool = True) -> Path:
-    """Create *path* and any missing parents as ``0700`` directories, and
-    tighten *path* itself if it already existed.  With
-    ``follow_symlinks=False`` a symlink at *path* is refused rather than
-    followed (for directories at predictable, shared locations)."""
-    path = Path(path)
-    if not follow_symlinks and path.is_symlink():
-        raise PermissionError(f"{path} is a symbolic link; refusing to use it")
-    missing = []
-    node = path
-    while not node.exists():
-        missing.append(node)
-        node = node.parent
-    for directory in reversed(missing):
-        with contextlib.suppress(FileExistsError):
-            directory.mkdir(mode=DIR_MODE)
-        os.chmod(directory, DIR_MODE)
-    if not missing:
-        if path.stat().st_uid != os.getuid():
+#: Linux: open a path without needing permissions on it and without
+#: blocking; the mode is then changed through ``/proc/self/fd``.
+_O_PATH = getattr(os, "O_PATH", 0)
+
+
+def _secure_dir(path: Path, *, follow: bool) -> None:
+    """Make an existing directory ``0700`` through a descriptor, so nothing
+    can be swapped in between the check and the change: refuse a symlink
+    (unless *follow*), a non-directory and a directory of another user.
+    Works on a directory created as ``0000`` (umask ``0777``) too."""
+    flags = (_O_PATH or (os.O_RDONLY | os.O_NONBLOCK)) | (
+        0 if follow else os.O_NOFOLLOW
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(
+                f"{path} is a symbolic link; refusing to use it"
+            ) from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISLNK(info.st_mode):  # O_PATH | O_NOFOLLOW opens the link itself
+            raise PermissionError(f"{path} is a symbolic link; refusing to use it")
+        if not stat.S_ISDIR(info.st_mode):
+            raise PermissionError(f"{path} is not a directory")
+        if info.st_uid != os.getuid():
             raise PermissionError(
                 f"{path} belongs to another user; refusing to keep private data there"
             )
-        os.chmod(path, DIR_MODE)
+        if _O_PATH and os.path.isdir("/proc/self/fd"):
+            os.chmod(f"/proc/self/fd/{fd}", DIR_MODE)  # the inode opened, not the path
+        else:
+            os.fchmod(fd, DIR_MODE)
+    finally:
+        os.close(fd)
+
+
+def private_dir(path: Path, *, follow_symlinks: bool = True) -> Path:
+    """Create *path* and any missing parents as ``0700`` directories, and
+    tighten *path* itself if it already existed.
+
+    Every directory created here is then checked through an ``O_NOFOLLOW``
+    descriptor: if another user won a race and put something at the path
+    first, ``mkdir`` fails and the check refuses a link or a directory that
+    is not ours.  An existing *path* is followed if it is a symlink only
+    with ``follow_symlinks=True`` (a user's own ``--out``); use ``False``
+    for directories at predictable, shared locations.
+    """
+    path = Path(path)
+    missing = []
+    node = path
+    while not os.path.lexists(node):
+        missing.append(node)
+        node = node.parent
+    for directory in reversed(missing):
+        with contextlib.suppress(FileExistsError):  # checked just below
+            os.mkdir(directory, DIR_MODE)
+        _secure_dir(directory, follow=False)
+    if not missing:
+        _secure_dir(path, follow=follow_symlinks)
     return path
 
 

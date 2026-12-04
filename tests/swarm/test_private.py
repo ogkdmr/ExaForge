@@ -47,7 +47,8 @@ def test_directory_of_another_user_is_refused(
     monkeypatch.setattr(os, "getuid", lambda: real + 1)
     with pytest.raises(PermissionError, match="belongs to another user"):
         private_dir(tmp_path / "theirs")
-    private_dir(tmp_path / "theirs" / "new")  # creating inside it is fine
+    monkeypatch.undo()  # as ourselves again: creating inside it is fine
+    private_dir(tmp_path / "theirs" / "new")
 
 
 def test_atomic_private_write_ignores_the_umask(tmp_path: Path) -> None:
@@ -62,3 +63,45 @@ def test_atomic_private_write_ignores_the_umask(tmp_path: Path) -> None:
         os.umask(old)
     assert mode(target) == 0o600 and target.read_text() == "new"
     assert [p.name for p in tmp_path.iterdir()] == ["summary.json"]  # no temp left
+
+
+def test_a_link_planted_while_the_root_is_created_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review follow-up: between the symlink check and mkdir another user can
+    plant a link at the predictable root; mkdir's FileExistsError was then
+    swallowed and chmod followed the link to its target."""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    os.chmod(victim, 0o755)
+    root = tmp_path / "exaforge-swarm-me"
+    real_mkdir = os.mkdir
+
+    def racing_mkdir(
+        path: object, mode: int = 0o777, *args: object, **kw: object
+    ) -> None:
+        if Path(str(path)) == root and not os.path.lexists(root):
+            os.symlink(victim, root)  # the other user wins the race
+        real_mkdir(path, mode, *args, **kw)
+
+    monkeypatch.setattr(os, "mkdir", racing_mkdir)
+    with pytest.raises(PermissionError, match="symbolic link"):
+        private_dir(root, follow_symlinks=False)
+    assert mode(victim) == 0o755
+
+
+def test_an_existing_directory_is_tightened_through_a_descriptor(
+    tmp_path: Path,
+) -> None:
+    d = tmp_path / "out"
+    d.mkdir()
+    os.chmod(d, 0o755)
+    linked = tmp_path / "out-link"
+    linked.symlink_to(d, target_is_directory=True)
+    private_dir(linked)  # a user's own --out may be a link to their directory
+    assert mode(d) == 0o700
+    with pytest.raises(PermissionError, match="symbolic link"):
+        private_dir(linked, follow_symlinks=False)
+    (tmp_path / "file").write_text("x")
+    with pytest.raises(PermissionError, match="not a directory"):
+        private_dir(tmp_path / "file")

@@ -374,3 +374,108 @@ class TestNonFiniteNumbers:
         assert validate_json_schema({"other": float("inf")}, self.SCHEMA)
         with pytest.raises(ValueError, match="NaN"):
             extract_json('{"score": NaN}')
+
+
+class TestRefPointers:
+    """Review #4793275826: a local ``$ref`` is an RFC 6901 JSON Pointer."""
+
+    def test_reviewers_example(self) -> None:
+        schema = {"allOf": [{"type": "string"}], "$ref": "#/allOf/0"}
+        check_schema_supported(schema)
+        assert validate_json_schema("x", schema) == []
+        assert validate_json_schema(1, schema)
+
+    def test_pointer_tokens(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "idx": {"$ref": "#/$defs/choices/anyOf/1"},  # array index
+                "empty": {"$ref": "#/$defs/"},  # the "" key, not $defs itself
+                "slash": {"$ref": "#/$defs/a~1b"},  # ~1 is "/"
+                "tilde": {"$ref": "#/$defs/m~0n"},  # ~0 is "~"
+                "tilde_one": {"$ref": "#/$defs/~01"},  # "~1", not "/"
+                "pct": {"$ref": "#/$defs/sp%20ace"},  # URI fragment encoding
+                "tree": {"$ref": "#/$defs/tree"},  # recursive
+                "again": {"$ref": "#"},  # the whole schema
+            },
+            "$defs": {
+                "choices": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                "": {"type": "integer"},
+                "a/b": {"type": "boolean"},
+                "m~n": {"type": "null"},
+                "~1": {"const": "tilde-one"},
+                "/": {"const": "slash"},
+                "sp ace": {"type": "number"},
+                "tree": {
+                    "type": "object",
+                    "properties": {
+                        "kids": {"type": "array", "items": {"$ref": "#/$defs/tree"}}
+                    },
+                },
+            },
+        }
+        check_schema_supported(schema)
+        good = {
+            "idx": 3,
+            "empty": 4,
+            "slash": True,
+            "tilde": None,
+            "tilde_one": "tilde-one",
+            "pct": 1.5,
+            "tree": {"kids": [{"kids": []}]},
+            "again": {"idx": 1},
+        }
+        assert validate_json_schema(good, schema) == []
+        bad = {
+            "idx": "x",
+            "empty": "x",
+            "slash": 1,
+            "tilde": 0,
+            "tilde_one": "slash",
+            "pct": "x",
+            "tree": {"kids": [{"kids": 3}]},
+            "again": {"idx": "x"},
+        }
+        errors = validate_json_schema(bad, schema)
+        for key in (
+            "idx",
+            "empty",
+            "slash",
+            "tilde",
+            "tilde_one",
+            "pct",
+            "tree",
+            "again",
+        ):
+            assert any(e.startswith(f"$.{key}") for e in errors), (key, errors)
+
+    @pytest.mark.parametrize(
+        "ref, message",
+        [
+            ("#/$defs/missing", "no 'missing'"),
+            ("#/$defs/choices/anyOf/2", "no index '2'"),
+            ("#/$defs/choices/anyOf/01", "no index '01'"),
+            ("#/$defs/choices/anyOf/-", "no index '-'"),
+            ("#/$defs/choices/type/x", "cannot descend into"),
+            ("#anchor", "not a JSON Pointer"),
+            ("#/$defs/bad~2escape", "invalid escape"),
+            ("#/$defs", "not a supported schema"),
+        ],
+    )
+    def test_bad_pointers_fail_when_the_schema_loads(
+        self, tmp_path: Path, ref: str, message: str
+    ) -> None:
+        schema = {
+            "properties": {"p": {"$ref": ref}},
+            "$defs": {
+                "choices": {
+                    "type": "number",
+                    "anyOf": [{"type": "string"}, {"type": "integer"}],
+                }
+            },
+        }
+        with pytest.raises(ValueError, match=message):
+            check_schema_supported(schema)
+        manifest = {**BASE, "output": {"schema": "schema.json"}}
+        with pytest.raises(ValueError, match=r"#/properties/p: .*\$ref"):
+            load_bundle(bundle(tmp_path, manifest, schema=schema))

@@ -159,7 +159,27 @@ class TestEnvHelpers:
         env = {"no_proxy": "a,b"}
         add_no_proxy(env, "c")
         add_no_proxy(env, "c")
-        assert env["no_proxy"] == "a,b,c" and env["NO_PROXY"] == "c"
+        assert env["no_proxy"] == env["NO_PROXY"] == "a,b,c"
+
+    def test_uppercase_exemptions_reach_both_forms(self) -> None:
+        # Review follow-up: with only NO_PROXY set, the new lowercase no_proxy
+        # held just the endpoint, so lowercase-first clients lost the rest.
+        env = {"NO_PROXY": "localhost, .hsn.example"}
+        add_no_proxy(env, "node1")
+        assert env["no_proxy"] == env["NO_PROXY"] == "localhost,.hsn.example,node1"
+
+    def test_both_forms_are_merged(self) -> None:
+        env = {"no_proxy": "a,b", "NO_PROXY": "b,c"}
+        add_no_proxy(env, "node1")
+        assert env["no_proxy"] == env["NO_PROXY"] == "a,b,c,node1"
+
+    @pytest.mark.parametrize(
+        "env",
+        [{"no_proxy": "*"}, {"NO_PROXY": " * "}, {"no_proxy": "a", "NO_PROXY": "*"}],
+    )
+    def test_wildcard_stays_a_wildcard(self, env: dict[str, str]) -> None:
+        add_no_proxy(env, "node1")  # "*,node1" would stop meaning "everything"
+        assert env["no_proxy"] == env["NO_PROXY"] == "*"
 
 
 class TestOpenClaude:

@@ -88,6 +88,28 @@ def _leaks(*texts: str | None) -> bool:
     return any(m in (t or "") for t in texts for m in CONTROL_MARKERS)
 
 
+def _decoded_strings(arguments: str | None) -> list[str]:
+    """Every string a tool receives from its JSON arguments, keys included,
+    with escapes decoded: raw text such as ``\\u003cctrl3\\u003e`` hides a
+    marker that the tool gets as ``<ctrl3>``."""
+    try:
+        value = json.loads(arguments or "")
+    except ValueError:
+        return []
+    found: list[str] = []
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            found.append(node)
+        elif isinstance(node, dict):
+            found += [str(key) for key in node]
+            stack += list(node.values())
+        elif isinstance(node, list):
+            stack += node
+    return found
+
+
 def smoke(
     url: str, model: str, expect_reasoning: bool = False, max_tokens: int = 512
 ) -> int:
@@ -108,7 +130,8 @@ def smoke(
     seen = [msg.get("content"), _reasoning(msg)]
     for call in calls:
         fn = call.get("function") or {}
-        seen += [fn.get("name"), fn.get("arguments")]
+        args = fn.get("arguments")
+        seen += [fn.get("name"), args, *_decoded_strings(args)]
 
     # Deltas carry each tool call in fragments: reassemble them by index.
     streamed: dict[int, dict[str, str]] = {}
@@ -131,7 +154,8 @@ def smoke(
     print(f"streaming tool call:     {'PASS' if good else 'FAIL'}  name={names} args={args!r}")
     ok &= good
     seen += [content, reasoning]
-    seen += [text for call in streamed.values() for text in call.values()]
+    for call in streamed.values():
+        seen += [call["name"], call["arguments"], *_decoded_strings(call["arguments"])]
 
     if expect_reasoning:
         ok &= _check_reasoning(url, model, max_tokens)

@@ -248,3 +248,30 @@ class TestSmoke:
         r = _smoke(server, ERGO, "--expect-reasoning", "--max-tokens", "4096")
         assert r.returncode == 0, r.stdout + r.stderr
         assert {q["max_tokens"] for q in server.requests} == {4096}
+
+
+@pytest.mark.parametrize("corrupted", ["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param('{"city": "\\u003cctrl3\\u003eParis"}', id="escaped-value"),
+        pytest.param(
+            '{"\\u003cctrl3\\u003e": "Paris", "city": "Paris"}', id="escaped-key"
+        ),
+    ],
+)
+def test_escaped_control_token_in_arguments_fails(
+    server: _Server, corrupted: str, arguments: str
+) -> None:
+    """Review follow-up: the leak check scanned the raw argument JSON, so a
+    marker written as JSON escapes passed although the tool gets <ctrl3>."""
+    assert "<ctrl3>" not in arguments and "<ctrl3>" in str(json.loads(arguments))
+    bad = {**CALL, "function": {"name": "get_weather", "arguments": arguments}}
+    bad_tool = {**ERGO["tool"], "tool_calls": [bad]}
+    if corrupted == "non-streaming":
+        reply = {**ERGO, "tool": bad_tool, "stream_tool": _deltas(ERGO["tool"])}
+    else:
+        reply = {**ERGO, "stream_tool": _deltas(bad_tool)}
+    r = _smoke(server, reply, "--expect-reasoning")
+    assert r.returncode == 1, r.stdout
+    assert "<ctrl3>" in _line(r.stdout, "tool calls, no control-token text: FAIL")

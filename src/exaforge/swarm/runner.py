@@ -46,7 +46,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any
 
-from exaforge.lustre import atomic_write
 from exaforge.swarm.harness.base import (
     MARKER_ENV,
     AgentTask,
@@ -54,6 +53,15 @@ from exaforge.swarm.harness.base import (
     HarnessCommand,
     HarnessResult,
     check_env_passthrough,
+)
+from exaforge.swarm.harness.streams import STDERR_FILE, STDOUT_FILE
+from exaforge.swarm.outdir import OutputDirLock, claim_output_dir
+from exaforge.swarm.private import (
+    open_nofollow,
+    private_dir,
+    private_open,
+    write_private,
+    write_private_atomic,
 )
 from exaforge.swarm.scheduler import AdmissionError, Lease, Scheduler
 from exaforge.swarm.task import SwarmTask, Validation
@@ -68,12 +76,15 @@ SUMMARY_FILE = "summary.json"
 #: failed validation) and ``budget_exceeded`` are final.
 RETRYABLE = frozenset({"failed", "timeout", "malformed"})
 
-_MAX_STDOUT = 1 << 20  # raw stdout kept in a quarantine record
+_MAX_STDOUT = 1 << 20  # raw stdout tail kept in a quarantine record
+_MAX_STDERR = 16 << 10  # stderr tail kept in a quarantine record
+#: The most of a harness's stdout the runner reads: its tail, where results
+#: and final events are.  Bounds the runner's memory against a chatty agent.
+_READ_LIMIT = 16 << 20
 #: How long to wait for a SIGKILLed process to be reaped.  A process stuck
 #: in uninterruptible I/O (e.g. on a hung filesystem) only dies once the I/O
 #: returns; the runner must not hang with it.
 _REAP_TIMEOUT_S = 30.0
-_MAX_STDERR = 16 << 10  # stderr tail kept in a quarantine record
 
 
 @dataclass
@@ -146,9 +157,17 @@ def load_done_ids(path: Path) -> set[str]:
 
 
 def item_key(item_id: str) -> str:
-    """Filesystem- and env-safe, collision-free name for an item ID."""
+    """Filesystem- and env-safe name for an item ID: a readable prefix plus
+    the ID's full SHA-256, so distinct IDs never share a workdir or a
+    process marker (a short digest of a truncated ID could)."""
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", item_id)[:48]
-    return f"{safe}-{hashlib.sha1(item_id.encode()).hexdigest()[:8]}"
+    return f"{safe}-{hashlib.sha256(item_id.encode()).hexdigest()}"
+
+
+def default_scratch_root() -> Path:
+    """Where agent workdirs go without ``--workdir-root``: a per-user
+    directory in the node's temp dir (``$TMPDIR``)."""
+    return Path(tempfile.gettempdir()) / f"exaforge-swarm-{getpass.getuser()}"
 
 
 def new_run_id() -> str:
@@ -208,6 +227,7 @@ class _Outcome:
     validation: Validation | None = None
     stdout: str = ""
     stderr: str = ""
+    stdout_cut: bool = False  # stdout.txt was longer than what was read
 
 
 ProgressCallback = Callable[[int, int, str, float, str], Any]
@@ -248,6 +268,8 @@ class AgentRunner:
         run_id: str | None = None,
         on_progress: ProgressCallback | None = None,
         on_failure: FailureCallback | None = None,
+        identity: dict[str, Any] | None = None,
+        force_resume: bool = False,
     ) -> None:
         self.task = task
         self.harness = harness
@@ -255,16 +277,19 @@ class AgentRunner:
         self.out_dir = Path(out_dir)
         self.config = config or RunnerConfig()
         self.run_id = run_id or new_run_id()
-        root = (
-            Path(workdir_root)
-            if workdir_root
-            else (Path(tempfile.gettempdir()) / f"exaforge-swarm-{getpass.getuser()}")
-        )
+        root = Path(workdir_root) if workdir_root else default_scratch_root()
+        # The default root has a predictable name in a shared directory, so
+        # it is checked for ownership and tightened before use.
+        self._shared_root = None if workdir_root else root
         # Absolute: harnesses run with their attempt dir as cwd, so a relative
         # root would make every generated path resolve beneath it again.
         self.work_root = (root / self.run_id).resolve()
         self.on_progress = on_progress
         self.on_failure = on_failure
+        #: The job's identity (see :mod:`exaforge.swarm.outdir`): resuming an
+        #: output directory requires it to match, unless *force_resume*.
+        self.identity = identity
+        self.force_resume = force_resume
         self.status_counts: Counter[str] = Counter()
         self.skipped: Counter[str] = Counter()
         self._attempts = 0
@@ -282,18 +307,38 @@ class AgentRunner:
     # -- main loop --------------------------------------------------------
 
     async def run(self, items: Iterable[dict[str, Any] | BadLine]) -> dict[str, Any]:
-        """Process *items*; return (and write) the run summary."""
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        """Process *items*; return (and write) the run summary.
+
+        Raises :class:`~exaforge.swarm.outdir.OutputDirBusyError` if another
+        run holds the output directory.
+        """
+        private_dir(self.out_dir)
+        # Held from the repair and the read of the done IDs to the last
+        # append, so two runs never share an output directory.
+        with OutputDirLock(self.out_dir):
+            return await self._run(items)
+
+    async def _run(self, items: Iterable[dict[str, Any] | BadLine]) -> dict[str, Any]:
+        if self._shared_root is not None:  # predictable name, shared directory
+            private_dir(self._shared_root, follow_symlinks=False)
+        private_dir(self.work_root)
         results_path = self.out_dir / RESULTS_FILE
         quarantine_path = self.out_dir / QUARANTINE_FILE
+        if self.identity is not None:
+            claim_output_dir(
+                self.out_dir,
+                self.identity,
+                force=self.force_resume,
+                data_files=(results_path, quarantine_path),
+            )
         for path in (results_path, quarantine_path):
             repair_jsonl_tail(path)
         done = load_done_ids(results_path)
         started, started_at = time.monotonic(), _now()
         interrupted = False
         with (
-            open(results_path, "a", encoding="utf-8") as res,
-            open(quarantine_path, "a", encoding="utf-8") as qua,
+            private_open(results_path, "a") as res,
+            private_open(quarantine_path, "a") as qua,
         ):
             self._results, self._quarantine = res, qua
             try:
@@ -325,7 +370,7 @@ class AgentRunner:
             finally:
                 self._results = self._quarantine = None
                 summary = self._summary(started, started_at, interrupted)
-                atomic_write(
+                write_private_atomic(
                     self.out_dir / SUMMARY_FILE, json.dumps(summary, indent=2) + "\n"
                 )
                 if not self.config.keep_workdirs:
@@ -446,10 +491,11 @@ class AgentRunner:
         workdir = self.work_root / key / f"attempt{attempt_no}"
         assert workdir.is_absolute(), workdir
         shutil.rmtree(workdir, ignore_errors=True)
-        workdir.mkdir(parents=True)
+        private_dir(workdir)
         self._attempts += 1
         start = time.monotonic()
         stdout = stderr = ""
+        stdout_cut = False
         status: str
         error: str | None
         returncode: int | None = None
@@ -462,8 +508,8 @@ class AgentRunner:
             returncode, timed_out, start_error = await self._execute(
                 cmd, workdir, marker
             )
-            stdout = _read(workdir / "stdout.txt")
-            stderr = _read(workdir / "stderr.txt")
+            stdout, stdout_cut = _read_tail(workdir / STDOUT_FILE, _READ_LIMIT)
+            stderr, _ = _read_tail(workdir / STDERR_FILE, _MAX_STDERR)
             if start_error is not None:
                 status, error = "failed", start_error
             elif timed_out:
@@ -505,7 +551,7 @@ class AgentRunner:
             status,
             duration,
         )
-        return _Outcome(status, record, result, validation, stdout, stderr)
+        return _Outcome(status, record, result, validation, stdout, stderr, stdout_cut)
 
     async def _execute(
         self, cmd: HarnessCommand, workdir: Path, marker: str
@@ -513,8 +559,8 @@ class AgentRunner:
         """Run *cmd*; return ``(returncode, timed_out, start_error)``."""
         stdin_path = cmd.stdin_path or Path(os.devnull)
         with (
-            open(workdir / "stdout.txt", "wb") as out,
-            open(workdir / "stderr.txt", "wb") as err,
+            private_open(workdir / STDOUT_FILE, "wb") as out,
+            private_open(workdir / STDERR_FILE, "wb") as err,
             open(stdin_path, "rb") as stdin,
         ):
             try:
@@ -650,8 +696,11 @@ class AgentRunner:
                 if outcome.validation is not None:
                     record["parsed"] = outcome.validation.result
                     record["errors"] = outcome.validation.errors
-                record["stdout"] = outcome.stdout[:_MAX_STDOUT]
-                record["stdout_truncated"] = len(outcome.stdout) > _MAX_STDOUT
+                kept = outcome.stdout[-_MAX_STDOUT:]
+                record["stdout"] = kept
+                record["stdout_truncated"] = outcome.stdout_cut or len(kept) < len(
+                    outcome.stdout
+                )
                 record["stderr_tail"] = outcome.stderr[-_MAX_STDERR:]
             self._write(self._quarantine, record)
             if self.on_failure is not None:
@@ -704,11 +753,17 @@ def _percentile(sorted_values: list[float], pct: float) -> float | None:
     return round(sorted_values[rank - 1], 3)
 
 
-def _read(path: Path) -> str:
+def _read_tail(path: Path, limit: int) -> tuple[str, bool]:
+    """The last *limit* bytes of *path* as text, and whether the file was
+    longer (a harness's output can be arbitrarily large)."""
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - limit))
+            data = fh.read(limit)
     except OSError:
-        return ""
+        return "", False
+    return data.decode("utf-8", errors="replace"), size > limit
 
 
 def _now() -> str:
@@ -725,7 +780,7 @@ def repair_jsonl_tail(path: Path) -> Path | None:
     """
     if not path.is_file():
         return None
-    with open(path, "rb+") as fh:
+    with os.fdopen(open_nofollow(path, os.O_RDWR), "rb+") as fh:
         size = fh.seek(0, os.SEEK_END)
         if size == 0:
             return None
@@ -745,7 +800,7 @@ def repair_jsonl_tail(path: Path) -> Path | None:
             return None
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         sidecar = path.with_name(f"{path.name}.torn.{stamp}")
-        sidecar.write_bytes(tail)  # archive first, then cut
+        write_private(sidecar, tail)  # archive first, then cut
         fh.truncate(start)
     logger.warning(
         "%s ended in a torn record (%d bytes); moved it to %s", path, len(tail), sidecar

@@ -133,7 +133,7 @@ Every record ends as **exactly one line** in one of two files in `--out`:
 | File | Holds |
 |---|---|
 | `results.jsonl` | `status: ok`: the validated `result`, plus `endpoint`, `model`, `usage`, `num_turns`, `attempt_log` |
-| `quarantine.jsonl` | Everything else, never dropped: `status` (`invalid`, `failed`, `timeout`, `malformed`, `budget_exceeded`, `render_error`, `admission_error`, `bad_input`), `reason`, the raw `stdout`, the `stderr_tail`, the parsed answer and validation `errors` |
+| `quarantine.jsonl` | Everything else, never dropped: `status` (`invalid`, `failed`, `timeout`, `malformed`, `budget_exceeded`, `render_error`, `admission_error`, `bad_input`), `reason`, the last 1 MiB of the raw `stdout` (`stdout_truncated` when it was longer), the `stderr_tail`, the parsed answer and validation `errors` |
 
 `summary.json` has the counts, p50/p95 task time and per-endpoint scheduler statistics, and `job-<run_id>.yaml` records the exact job.
 

@@ -702,3 +702,41 @@ async def test_colliding_ids_get_separate_workdirs(
     assert quarantine == [] and len(results) == 2
     workdirs = {r["attempt_log"][0]["workdir"] for r in results}
     assert len(workdirs) == 2
+
+
+async def test_output_reads_are_capped(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review follow-up: the runner read a chatty agent's whole stdout into
+    memory before cutting the quarantine copy."""
+    import tracemalloc
+
+    import exaforge.swarm.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "_READ_LIMIT", 64 << 10, raising=False)
+    monkeypatch.setattr(runner_mod, "_MAX_STDOUT", 16 << 10)
+    noise = 8 << 20
+    runner = make_runner(
+        tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), max_retries=0
+    )
+    tracemalloc.start()
+    try:
+        await runner.run(
+            [
+                echo_item("ok-noisy", noise=noise),
+                echo_item("bad-noisy", mode="malformed", noise=noise),
+            ]
+        )
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    results, (quarantined,) = outputs(runner)
+    assert [r["id"] for r in results] == ["ok-noisy"]  # the result is in the tail
+    assert quarantined["id"] == "bad-noisy" and quarantined["stdout_truncated"]
+    kept = quarantined["stdout"]
+    assert len(kept) <= 16 << 10
+    assert kept.rstrip().endswith("this is {not json")  # the tail, not the head
+    assert peak < noise // 4  # the runner never held the 8 MiB outputs

@@ -15,6 +15,7 @@ ECHO_TEMPLATE = """Echo task for item {id}.
 ECHO={word}
 FAKE_MODE={mode}
 FAKE_SLEEP={sleep}
+FAKE_NOISE={noise}
 A JSON example that must survive rendering: {"echo": "<word>"}
 """
 
@@ -36,7 +37,13 @@ def write_echo_bundle(root: Path, **manifest_overrides: object) -> Path:
         "name": "echo",
         "prompt": {
             "template": "prompt.md",
-            "fields": {"id": "id", "word": "word", "mode": "mode", "sleep": "sleep"},
+            "fields": {
+                "id": "id",
+                "word": "word",
+                "mode": "mode",
+                "sleep": "sleep",
+                "noise": "noise",
+            },
         },
         "output": {"schema": "schema.json"},
         "agent": {"tools": ["Bash"], "timeout_s": 30, "max_retries": 1},
@@ -49,9 +56,19 @@ def write_echo_bundle(root: Path, **manifest_overrides: object) -> Path:
 
 
 def echo_item(
-    item_id: str, mode: str = "ok", sleep: float = 0, word: str | None = None
+    item_id: str,
+    mode: str = "ok",
+    sleep: float = 0,
+    word: str | None = None,
+    noise: int = 0,
 ) -> dict:
-    return {"id": item_id, "word": word or f"w-{item_id}", "mode": mode, "sleep": sleep}
+    return {
+        "id": item_id,
+        "word": word or f"w-{item_id}",
+        "mode": mode,
+        "sleep": sleep,
+        "noise": noise,
+    }
 
 
 def read_jsonl(path: Path) -> list[dict]:

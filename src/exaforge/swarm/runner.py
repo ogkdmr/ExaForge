@@ -68,12 +68,15 @@ SUMMARY_FILE = "summary.json"
 #: failed validation) and ``budget_exceeded`` are final.
 RETRYABLE = frozenset({"failed", "timeout", "malformed"})
 
-_MAX_STDOUT = 1 << 20  # raw stdout kept in a quarantine record
+_MAX_STDOUT = 1 << 20  # raw stdout tail kept in a quarantine record
+_MAX_STDERR = 16 << 10  # stderr tail kept in a quarantine record
+#: The most of a harness's stdout the runner reads: its tail, where results
+#: and final events are.  Bounds the runner's memory against a chatty agent.
+_READ_LIMIT = 16 << 20
 #: How long to wait for a SIGKILLed process to be reaped.  A process stuck
 #: in uninterruptible I/O (e.g. on a hung filesystem) only dies once the I/O
 #: returns; the runner must not hang with it.
 _REAP_TIMEOUT_S = 30.0
-_MAX_STDERR = 16 << 10  # stderr tail kept in a quarantine record
 
 
 @dataclass
@@ -210,6 +213,7 @@ class _Outcome:
     validation: Validation | None = None
     stdout: str = ""
     stderr: str = ""
+    stdout_cut: bool = False  # stdout.txt was longer than what was read
 
 
 ProgressCallback = Callable[[int, int, str, float, str], Any]
@@ -452,6 +456,7 @@ class AgentRunner:
         self._attempts += 1
         start = time.monotonic()
         stdout = stderr = ""
+        stdout_cut = False
         status: str
         error: str | None
         returncode: int | None = None
@@ -464,8 +469,8 @@ class AgentRunner:
             returncode, timed_out, start_error = await self._execute(
                 cmd, workdir, marker
             )
-            stdout = _read(workdir / "stdout.txt")
-            stderr = _read(workdir / "stderr.txt")
+            stdout, stdout_cut = _read_tail(workdir / "stdout.txt", _READ_LIMIT)
+            stderr, _ = _read_tail(workdir / "stderr.txt", _MAX_STDERR)
             if start_error is not None:
                 status, error = "failed", start_error
             elif timed_out:
@@ -507,7 +512,7 @@ class AgentRunner:
             status,
             duration,
         )
-        return _Outcome(status, record, result, validation, stdout, stderr)
+        return _Outcome(status, record, result, validation, stdout, stderr, stdout_cut)
 
     async def _execute(
         self, cmd: HarnessCommand, workdir: Path, marker: str
@@ -652,8 +657,11 @@ class AgentRunner:
                 if outcome.validation is not None:
                     record["parsed"] = outcome.validation.result
                     record["errors"] = outcome.validation.errors
-                record["stdout"] = outcome.stdout[:_MAX_STDOUT]
-                record["stdout_truncated"] = len(outcome.stdout) > _MAX_STDOUT
+                kept = outcome.stdout[-_MAX_STDOUT:]
+                record["stdout"] = kept
+                record["stdout_truncated"] = outcome.stdout_cut or len(kept) < len(
+                    outcome.stdout
+                )
                 record["stderr_tail"] = outcome.stderr[-_MAX_STDERR:]
             self._write(self._quarantine, record)
             if self.on_failure is not None:
@@ -706,11 +714,17 @@ def _percentile(sorted_values: list[float], pct: float) -> float | None:
     return round(sorted_values[rank - 1], 3)
 
 
-def _read(path: Path) -> str:
+def _read_tail(path: Path, limit: int) -> tuple[str, bool]:
+    """The last *limit* bytes of *path* as text, and whether the file was
+    longer (a harness's output can be arbitrarily large)."""
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - limit))
+            data = fh.read(limit)
     except OSError:
-        return ""
+        return "", False
+    return data.decode("utf-8", errors="replace"), size > limit
 
 
 def _now() -> str:

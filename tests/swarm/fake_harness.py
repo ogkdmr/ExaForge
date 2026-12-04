@@ -11,7 +11,8 @@ one of ``ok`` (default), ``sleep`` (``FAKE_SLEEP=<seconds>`` first),
 (crash on the first call for this prompt; needs ``$FAKE_HARNESS_STATE``),
 ``orphan`` (leave a same-group child and a setsid child behind, then
 answer) and ``big_usage``.  ``hang`` and ``orphan`` write their
-children's PIDs to ``fake_pids.txt`` in the working directory.
+children's PIDs to ``fake_pids.txt`` in the working directory.  With
+``FAKE_NOISE=<bytes>`` it first writes that much junk to stdout.
 
 The answer: for a prompt with ``Item: X`` and ``Word: Y`` lines (the toy
 example) the correct toy JSON; for ``ECHO=<w>`` the JSON ``{"echo": "<w>"}``.
@@ -140,6 +141,11 @@ def main():
         if not os.path.isfile(config):
             sys.stderr.write(f"fake harness: no Codex config at {config!r}\n")
             sys.exit(6)
+    noise = int((re.search(r"FAKE_NOISE=(\d+)", prompt) or [None, "0"])[1])
+    if noise:  # a chatty agent: this many bytes of stdout before the result
+        line = "noise from a chatty agent\n"
+        sys.stdout.write(line * (noise // len(line) + 1))
+        sys.stdout.flush()
     mode = (re.search(r"FAKE_MODE=(\w+)", prompt) or [None, "ok"])[1]
     answer = json.dumps(answer_for(prompt))
     usage = (1200, 34)

@@ -96,7 +96,8 @@ def run(
         False,
         "--force-resume",
         help="Reuse --out's completed items even if it holds another job's results "
-        "(different bundle, items file, harness or model).",
+        "(see run_manifest.json: bundle, items, harness executable, model, timeout, "
+        "token budget, passthrough values).",
     ),
     preflight: bool = typer.Option(
         True,

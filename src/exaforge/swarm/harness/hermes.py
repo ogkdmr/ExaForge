@@ -24,7 +24,10 @@ What the mock showed, and why the settings are what they are:
   ``session_id: <id>`` on stderr (output without that stderr line is
   treated as malformed).  The answer is the session's saved final message,
   never stdout; Hermes's secret redaction is off, as it would rewrite
-  secret-looking text in that message and in tool output.  The exit code is
+  secret-looking text in that message and in tool output.  The advisory
+  Hermes appends to the printed answer only, when ``write_file`` or
+  ``patch`` calls failed and nothing replaced them, goes into the
+  result's ``warnings`` (``harness_meta`` in the output records).  The exit code is
   0 on success, 1 when the run failed (the error then replaces the answer
   on stdout).  Token usage, API calls and tool calls are summed over the
   attempt's own ``HERMES_HOME/state.db``: every session (after compressing
@@ -170,6 +173,12 @@ MAX_ARG_BYTES = 131072
 
 _SESSION_ID = re.compile(r"^session_id:\s*(\S+)\s*$", re.M)
 _VERSION = re.compile(r"Hermes Agent v(\S+)")
+#: The first line of the advisory Hermes appends to the printed answer, but
+#: not the saved one, when write_file or patch calls failed and nothing
+#: replaced them (its "file-mutation verifier").
+_MUTATION_ADVISORY = re.compile(
+    r"^\S*[ \t]*File-mutation verifier: \d+ file\(s\) were NOT modified", re.M
+)
 #: Hermes's own diagnostic at the end of each turn (logs/agent.log).
 _TURN_ENDED = re.compile(
     r"Turn ended: reason=(?P<reason>.*?) model=.* session=(?P<session>\S+)\s*$", re.M
@@ -550,6 +559,9 @@ class HermesAdapter(HarnessAdapter):
         # The answer is the saved final message as it is, not stdout: -Q
         # still prints notices there (an auto-repaired tool name, for one).
         answer = last["content"] if ok and last is not None else None
+        advisory = _mutation_advisory(stdout, (last or {}).get("content") or "")
+        if advisory:
+            meta["warnings"] = [advisory]
         return HarnessResult(
             ok=ok,
             answer=answer,
@@ -572,6 +584,16 @@ class HermesAdapter(HarnessAdapter):
                 f"allow_broader_toolsets is set: {_describe(extra)}"
             )
         return warnings
+
+
+def _mutation_advisory(stdout: str, saved: str) -> str | None:
+    """Hermes's failed-file-mutation advisory from the end of the printed
+    answer (*stdout*), unless those words are the model's own (*saved*)."""
+    found = list(_MUTATION_ADVISORY.finditer(stdout))
+    if not found:
+        return None
+    advisory = stdout[found[-1].start() :].strip()
+    return None if advisory in saved else advisory
 
 
 def _db_rows(db: Path, sql: str, params: tuple = ()) -> list[dict[str, Any]] | None:

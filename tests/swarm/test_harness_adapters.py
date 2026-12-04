@@ -1360,6 +1360,27 @@ class TestHermesParsing:
         )
         assert not blank.ok and "no final answer" in blank.error
 
+    def test_failed_file_edits_are_surfaced_not_answered(self, tmp_path: Path) -> None:
+        """When write_file or patch failed and nothing replaced it, Hermes
+        appends an advisory to the printed answer but not to the saved one:
+        it goes into the result's warnings, never into the answer."""
+        footer = (
+            "\u26a0\ufe0f File-mutation verifier: 1 file(s) were NOT modified this "
+            "turn despite any wording above that may suggest otherwise. Run "
+            "`git status` or `read_file` to confirm.\n"
+            "  \u2022 `/w/a.py` \u2014 [patch] Could not find old_string"
+        )
+        _hermes_db(tmp_path / "hermes_home" / "state.db", final=("Edited it.", "stop"))
+        stdout = f"Edited it.\n\n{footer}\n"
+        result = HermesAdapter().parse_result(0, stdout, "session_id: s1\n", tmp_path)
+        assert result.ok and result.answer == "Edited it."
+        assert result.meta["warnings"] == [footer]
+        # The same words in the model's own answer are no advisory of Hermes's.
+        own = tmp_path / "own"
+        _hermes_db(own / "hermes_home" / "state.db", final=(footer, "stop"))
+        result = HermesAdapter().parse_result(0, footer + "\n", "session_id: s1\n", own)
+        assert result.ok and result.answer == footer and "warnings" not in result.meta
+
     def test_answer_is_never_edited(self, tmp_path: Path) -> None:
         """-Q prints the session on stderr only, so a line of the answer
         that looks like it ("session_id: ...") is part of the answer."""

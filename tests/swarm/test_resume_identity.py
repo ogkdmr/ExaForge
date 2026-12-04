@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from exaforge.cli import app
@@ -319,6 +320,31 @@ def test_a_new_harness_version_is_recorded_and_warned_not_refused(
         "fake-harness 2.0",
     ]
     assert manifest["forced"] is False  # not a different job
+
+
+@pytest.mark.parametrize(
+    "harness, options",
+    [
+        ("codex", {"sandbox": "danger-full-access", "network_access": False}),
+        ("pi", {"max_output_tokens": 4096}),
+        ("pi", {"api": "openai-responses"}),
+        ("hermes", {"max_output_tokens": 8192, "max_turns": 5}),
+        ("hermes", {"max_output_tokens": 8192, "context_length": 32768}),
+        ("hermes", {"max_output_tokens": 8192, "allow_broader_toolsets": True}),
+    ],
+)
+def test_harness_options_are_part_of_the_job(
+    job, harness: str, options: dict[str, object]
+) -> None:
+    """The adapters' options (harness_options in task.yaml) change what an
+    agent may do and how it runs; the bundle hash covers them."""
+    assert job(harness=harness).exit_code == 0
+    manifest = yaml.safe_load((job.bundle / "task.yaml").read_text())
+    manifest["harness_options"][harness] = options
+    (job.bundle / "task.yaml").write_text(yaml.safe_dump(manifest))
+    result = job(harness=harness)
+    assert result.exit_code == 2, result.output
+    assert "different job" in text(result) and "bundle_sha256" in text(result)
 
 
 def test_scheduling_settings_do_not_change_the_job(job) -> None:

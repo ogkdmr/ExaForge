@@ -215,10 +215,13 @@ class CodexAdapter(HarnessAdapter):
     ) -> HarnessResult:
         # Usage and failure events are spread over the whole JSONL stream,
         # while the runner hands over only its tail: stream the full file,
-        # one line at a time, keeping just the running totals.
+        # one line at a time, keeping just the running totals.  Codex frames
+        # events with LF and writes non-ASCII raw (serde_json), so both paths
+        # split on LF only; str.splitlines() would also split on the U+0085,
+        # U+2028 or U+2029 inside a JSON string.
         stream = workdir / STDOUT_FILE
         lines: Iterable[str | None] = (
-            iter_lines(stream) if stream.is_file() else stdout.splitlines()
+            iter_lines(stream) if stream.is_file() else stdout.split("\n")
         )
 
         answer: str | None = None

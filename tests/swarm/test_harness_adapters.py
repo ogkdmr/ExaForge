@@ -553,6 +553,25 @@ class TestCodexParsing:
         result = CodexAdapter().parse_result(0, out, "", tmp_path)
         assert result.ok and result.answer == "from events" and result.usage is None
 
+    def test_lf_framing(self, tmp_path: Path) -> None:
+        """Codex frames its JSONL with LF and writes non-ASCII raw (serde_json),
+        so U+0085, U+2028 and U+2029 inside a string are no line breaks.  Read
+        from the stdout given (no capture file), str.splitlines() broke the
+        agent_message line and the answer was lost."""
+        text = 'one\x85two\u2028three\u2029{"a": 1}'
+        out = self._events(
+            {"type": "thread.started", "thread_id": "t1"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+            {
+                "type": "turn.completed",
+                "usage": {"input_tokens": 10, "output_tokens": 3},
+            },
+        )
+        assert "\u2028" in out  # raw, as Codex writes it
+        result = CodexAdapter().parse_result(0, out, "", tmp_path)
+        assert result.ok and result.answer == text
+        assert result.usage is not None and result.usage.total == 13
+
     def test_turn_failed(self, tmp_path: Path) -> None:
         out = self._events(
             {"type": "turn.failed", "error": {"message": "stream error"}}

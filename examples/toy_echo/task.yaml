@@ -27,5 +27,11 @@ agent:
 egress:
   hosts: []          # this task calls no external service
 
+harness_options:
+  # Codex's sandbox needs unprivileged user namespaces, which Aurora nodes
+  # do not have (/proc/sys/user/max_user_namespaces is 0), so it cannot run
+  # a single command there. The other harnesses have no sandbox either.
+  codex: {sandbox: danger-full-access}
+
 # Optional: a SwarmTask subclass in this folder that adds a correctness check.
 entry_point: task:ToyEchoTask

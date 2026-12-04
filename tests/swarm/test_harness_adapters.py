@@ -323,11 +323,31 @@ class TestCodex:
         assert provider["base_url"] == f"{EP.url}/v1"
         assert provider["wire_api"] == "responses"
         assert cmd.env[provider["env_key"]] == "dummy"
+        # Only function tools, no network but the endpoint, no login shell.
+        assert config["allow_login_shell"] is False
+        assert config["web_search"] == "disabled"
+        assert config["agents"] == {"enabled": False}
+        assert config["features"] == {"goals": False, "plugins": False}
+        assert config["tools"] == {
+            "experimental_request_user_input": {"enabled": False}
+        }
+        assert config["skills"] == {"bundled": {"enabled": False}}
+        assert config["check_for_update_on_startup"] is False
+        assert config["analytics"] == config["feedback"] == {"enabled": False}
+        assert config["history"] == {"persistence": "none"}
+        assert "model_context_window" not in config  # unknown without preflight
+
+    def test_context_window_from_preflight(self, tmp_path: Path) -> None:
+        ep = EndpointRef(EP.url, "ergo", max_model_len=131072)
+        CodexAdapter().build_command(TASK, ep, tmp_path)
+        config = tomllib.loads((tmp_path / "codex_home" / "config.toml").read_text())
+        assert config["model_context_window"] == 131072
 
     def test_command_and_env(self, tmp_path: Path) -> None:
         cmd = CodexAdapter().build_command(TASK, EP, tmp_path)
         assert cmd.argv[:3] == ["codex", "exec", "--json"]
-        assert "--skip-git-repo-check" in cmd.argv
+        for flag in ("--skip-git-repo-check", "--strict-config", "--ephemeral"):
+            assert flag in cmd.argv
         assert cmd.argv[cmd.argv.index("--output-last-message") + 1] == str(
             tmp_path / "last_message.txt"
         )
@@ -353,9 +373,11 @@ class TestCodex:
         assert config["sandbox_mode"] == "danger-full-access"
         assert "sandbox_workspace_write" not in config
 
-    def test_bad_sandbox(self) -> None:
+    def test_bad_options(self) -> None:
         with pytest.raises(ValueError):
             CodexAdapter(sandbox="yolo")
+        with pytest.raises(TypeError, match="harness_options"):
+            get_harness("codex", wire_api="chat")  # Codex 0.173 has only responses
 
     def test_tools_not_applied_warning(self) -> None:
         assert CodexAdapter().check_tools([]) == []
@@ -483,13 +505,84 @@ class TestCodexParsing:
         )
         assert result.malformed
 
+    def test_commands_and_warning_items(self, tmp_path: Path) -> None:
+        """What Codex 0.173 printed when its sandbox could not start: a
+        warning item, a failed command, exit 0.  The run is ok as far as
+        Codex is concerned (the task's check judges the answer), and the
+        failed command is counted."""
+        out = self._events(
+            {"type": "thread.started", "thread_id": "t"},
+            {
+                "type": "item.completed",
+                "item": {"type": "error", "message": "Model metadata not found"},
+            },
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "command_execution",
+                    "aggregated_output": "bwrap: Creating new namespace failed",
+                    "exit_code": 1,
+                    "status": "failed",
+                },
+            },
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": "done"},
+            },
+        )
+        result = CodexAdapter().parse_result(0, out, "", tmp_path)
+        assert result.ok and result.answer == "done"
+        assert result.meta["commands"] == 1 and result.meta["failed_commands"] == 1
+
+
+def _executable(path: Path, body: str) -> str:
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+    return str(path)
+
+
+class TestCodexSandboxProbe:
+    BROKEN = (
+        'case "$1" in\n'
+        '  --version) echo "codex-cli 0.0.0" ;;\n'
+        '  sandbox) echo "$@" > "$(dirname "$0")/probe_args.txt"\n'
+        "    echo 'bwrap: Creating new namespace failed: nesting depth or "
+        "/proc/sys/user/max_*_namespaces exceeded (ENOSPC)' >&2; exit 1 ;;\n"
+        "esac\n"
+    )
+
+    def test_working_sandbox(self, fake_harness: str) -> None:
+        report = CodexAdapter(fake_harness).healthcheck()  # the fake runs the probe
+        assert report.ok, report.message
+
+    def test_broken_sandbox_stops_the_run(self, tmp_path: Path) -> None:
+        binary = _executable(tmp_path / "codex", self.BROKEN)
+        report = CodexAdapter(binary, sandbox="read-only").healthcheck()
+        assert not report.ok and report.version == "codex-cli 0.0.0"
+        assert "'read-only' sandbox cannot run commands" in report.message
+        assert "bwrap: Creating new namespace failed" in report.message
+        assert "sandbox: danger-full-access" in report.message
+        args = (tmp_path / "probe_args.txt").read_text().split()
+        assert args[:3] == ["sandbox", "-c", 'sandbox_mode="read-only"']
+
+    def test_unsandboxed_mode_is_not_probed(self, tmp_path: Path) -> None:
+        binary = _executable(tmp_path / "codex", self.BROKEN)
+        assert CodexAdapter(binary, sandbox="danger-full-access").healthcheck().ok
+        assert not (tmp_path / "probe_args.txt").exists()
+
+    def test_marker_not_exit_code_decides(self, tmp_path: Path) -> None:
+        silent = _executable(tmp_path / "codex", "exit 0\n")  # no marker printed
+        assert CodexAdapter(silent).sandbox_problem(silent) == "exit 0, no output"
+
 
 class TestHealthcheck:
     def test_missing_binary_is_reported_clearly(self) -> None:
         report = CodexAdapter("definitely-not-a-codex-binary").healthcheck()
         assert not report.ok
-        assert "not found on PATH" in report.message and "unverified" in report.message
-        assert "npm install -g @openai/codex" in report.message
+        assert (
+            "not found on PATH" in report.message and "mock-verified" in report.message
+        )
+        assert "npm install -g @openai/codex@0.173.0" in report.message
 
     def test_fake_binary(self, fake_harness: str) -> None:
         report = OpenClaudeAdapter(fake_harness).healthcheck()
@@ -504,9 +597,14 @@ class TestHealthcheck:
         assert not report.ok and "exited 5" in report.message
 
 
-@pytest.mark.parametrize(
-    "adapter", [OpenClaudeAdapter, ClaudeCodeAdapter, CodexAdapter]
-)
+ALL_ADAPTERS = [
+    OpenClaudeAdapter,
+    ClaudeCodeAdapter,
+    CodexAdapter,
+]
+
+
+@pytest.mark.parametrize("adapter", ALL_ADAPTERS)
 def test_passthrough_reaches_the_harness(
     adapter: type, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -530,17 +628,17 @@ def test_executable_paths_are_made_absolute(
     assert cmd.argv[0] == str(tmp_path / "bin" / "claude")
 
 
-@pytest.mark.parametrize(
-    "adapter", [OpenClaudeAdapter, ClaudeCodeAdapter, CodexAdapter]
-)
+@pytest.mark.parametrize("adapter", ALL_ADAPTERS)
 def test_generated_paths_are_absolute(adapter: type, tmp_path: Path) -> None:
     task = AgentTask("i", "p", ("Bash",), {"type": "object"})
     cmd = adapter().build_command(task, EP, tmp_path)
-    paths = [str(cmd.stdin_path)]
+    paths = [str(cmd.stdin_path)] if cmd.stdin_path else []
     paths += [
-        cmd.env[k] for k in ("HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR") if k in cmd.env
+        cmd.env[k]
+        for k in ("HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME")
+        if k in cmd.env
     ]
-    for flag in ("--output-last-message", "--output-schema"):
+    for flag in ("--output-last-message", "--output-schema", "--agent-dir"):
         if flag in cmd.argv:
             paths.append(cmd.argv[cmd.argv.index(flag) + 1])
     assert paths and all(Path(p).is_absolute() for p in paths), paths
@@ -551,6 +649,6 @@ def test_generated_paths_are_absolute(adapter: type, tmp_path: Path) -> None:
 def test_registry() -> None:
     assert set(HARNESSES) == {"openclaude", "claude_code", "codex"}
     with pytest.raises(ValueError, match="Unknown harness"):
-        get_harness("pi")
+        get_harness("aider")
     with pytest.raises(TypeError, match="harness_options"):
         get_harness("openclaude", nonsense=1)

@@ -4,6 +4,7 @@ shipped toy example (no endpoint is contacted: preflight is off or faked)."""
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -52,7 +53,9 @@ def test_help() -> None:
     assert result.exit_code == 0 and "--harness" in result.output
 
 
-@pytest.mark.parametrize("harness", ["openclaude", "claude_code", "codex"])
+@pytest.mark.parametrize(
+    "harness", ["openclaude", "claude_code", "codex"]
+)
 def test_toy_example_end_to_end(
     tmp_path: Path, endpoints_txt: Path, fake_harness: str, harness: str
 ) -> None:
@@ -253,7 +256,9 @@ def test_bad_placement_and_harness(tmp_path: Path, endpoints_txt: Path) -> None:
         "cloud",
     )
     assert result.exit_code == 2
-    result = swarm_run(tmp_path, "--endpoints", str(endpoints_txt), "--harness", "pi")
+    result = swarm_run(
+        tmp_path, "--endpoints", str(endpoints_txt), "--harness", "pi"
+    )
     assert result.exit_code == 2 and "Unknown harness" in result.output
 
 
@@ -270,7 +275,50 @@ def test_missing_codex_binary_is_reported(tmp_path: Path, endpoints_txt: Path) -
         "m",
     )
     assert result.exit_code == 2
-    assert "not found on PATH" in result.output and "unverified" in result.output
+    assert "not found on PATH" in result.output and "mock-verified" in result.output
+    assert not (tmp_path / "out" / "results.jsonl").exists()  # nothing started
+
+
+def test_broken_codex_sandbox_stops_the_run(
+    tmp_path: Path, endpoints_txt: Path
+) -> None:
+    """Where Codex's sandbox cannot start (no user namespaces, as on Aurora)
+    every command fails while Codex exits 0, so the run must not start."""
+    bundle = tmp_path / "toy"
+    shutil.copytree(TOY, bundle)
+    manifest = yaml.safe_load((bundle / "task.yaml").read_text())
+    del manifest["harness_options"]  # the default sandbox: workspace-write
+    (bundle / "task.yaml").write_text(yaml.safe_dump(manifest))
+    codex = tmp_path / "codex"
+    codex.write_text(
+        '#!/bin/sh\ncase "$1" in --version) echo "codex-cli 0.0.0" ;;\n'
+        "sandbox) echo 'bwrap: Creating new namespace failed' >&2; exit 1 ;; esac\n"
+    )
+    codex.chmod(0o755)
+    result = cli.invoke(
+        app,
+        [
+            "swarm",
+            "run",
+            "--bundle",
+            str(bundle),
+            "--items",
+            str(TOY / "items.jsonl"),
+            "--out",
+            str(tmp_path / "out"),
+            "--endpoints",
+            str(endpoints_txt),
+            "--harness",
+            "codex",
+            "--harness-bin",
+            str(codex),
+            "--model",
+            "m",
+            "--no-preflight",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "sandbox cannot run commands" in result.output
     assert not (tmp_path / "out" / "results.jsonl").exists()  # nothing started
 
 
@@ -540,12 +588,11 @@ def test_claude_code_max_tokens_beyond_the_context_stops_the_run(
     assert "max_output_tokens" in " ".join(result.output.split())
 
     # Lowering max_output_tokens in the bundle fixes it.
-    import shutil
-
     bundle = tmp_path / "toy"
     shutil.copytree(TOY, bundle)
-    with open(bundle / "task.yaml", "a") as fh:
-        fh.write("harness_options:\n  claude_code: {max_output_tokens: 4096}\n")
+    manifest = yaml.safe_load((bundle / "task.yaml").read_text())
+    manifest["harness_options"]["claude_code"] = {"max_output_tokens": 4096}
+    (bundle / "task.yaml").write_text(yaml.safe_dump(manifest))
     result = cli.invoke(
         app,
         [

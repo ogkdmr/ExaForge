@@ -321,3 +321,7 @@ def _print_summary(summary: dict) -> None:
 def main() -> None:
     """Entry point for the ``exaforge`` console script."""
     app()
+
+
+if __name__ == "__main__":  # python -m exaforge.cli
+    main()

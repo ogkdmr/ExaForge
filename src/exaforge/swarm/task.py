@@ -40,12 +40,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -259,14 +261,20 @@ class TemplateSwarmTask(SwarmTask):
         return self._pattern.sub(lambda m: values[m.group(0)], self.template)
 
     def validate_result(self, raw: Any, item: dict[str, Any]) -> Validation:
-        if self.schema is None:
-            return Validation.valid(raw)
-        value = raw
         if isinstance(raw, str):
-            try:
+            if self.schema is None:
+                return Validation.valid(raw)
+            try:  # the decoder already refuses NaN and Infinity
                 value = extract_json(raw)
             except ValueError as exc:
                 return Validation.invalid(f"answer is not JSON: {exc}")
+        else:  # structured output from the harness
+            value = raw
+            bad = non_finite_numbers(value)
+            if bad:
+                return Validation.invalid(*(f"{p}: {_NON_FINITE}" for p in bad))
+        if self.schema is None:
+            return Validation.valid(value)
         errors = validate_json_schema(value, self.schema)
         if errors:
             return Validation.invalid(*errors, result=value)
@@ -307,21 +315,68 @@ def load_bundle(bundle_dir: Path) -> SwarmTask:
 _FENCE = re.compile(r"```[A-Za-z0-9_-]*[ \t]*\n(.*?)```", re.DOTALL)
 
 
+_NON_FINITE = "NaN and Infinity are not JSON numbers"
+
+
+class _NonFiniteNumberError(ValueError):
+    pass
+
+
+def _reject_constant(name: str) -> Any:
+    raise _NonFiniteNumberError(f"{name} is not valid JSON ({_NON_FINITE})")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):  # e.g. 1e999
+        raise _NonFiniteNumberError(f"{text} overflows to infinity ({_NON_FINITE})")
+    return value
+
+
+def loads_strict(text: str) -> Any:
+    """``json.loads`` without Python's extensions: ``NaN``, ``Infinity`` and
+    numbers that overflow to infinity raise ``ValueError``."""
+    return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+
+
+def non_finite_numbers(value: Any, path: str = "$") -> list[str]:
+    """Paths of every NaN or infinite float in a decoded value, anywhere in
+    it (including properties no schema constrains)."""
+    if isinstance(value, float):
+        return [] if math.isfinite(value) else [path]
+    if isinstance(value, dict):
+        return [
+            p for k, v in value.items() for p in non_finite_numbers(v, f"{path}.{k}")
+        ]
+    if isinstance(value, list):
+        return [
+            p
+            for i, v in enumerate(value)
+            for p in non_finite_numbers(v, f"{path}[{i}]")
+        ]
+    return []
+
+
 def extract_json(text: str) -> Any:
     """Parse a JSON value from an agent's answer: the whole text, else the
     last fenced code block that parses, else the outermost ``{...}`` or
-    ``[...]`` span."""
+    ``[...]`` span.  Strict JSON: ``NaN`` and ``Infinity`` are refused."""
     stripped = text.strip()
     candidates = [stripped, *reversed(_FENCE.findall(text))]
     for open_, close in (("{", "}"), ("[", "]")):
         start, end = stripped.find(open_), stripped.rfind(close)
         if 0 <= start < end:
             candidates.append(stripped[start : end + 1])
+    non_finite: _NonFiniteNumberError | None = None
     for candidate in candidates:
         try:
-            return json.loads(candidate)
+            return loads_strict(candidate)
+        except _NonFiniteNumberError as exc:
+            non_finite = exc
         except ValueError:
             continue
+    if non_finite is not None:
+        raise ValueError(str(non_finite))
     raise ValueError("no JSON value found")
 
 
@@ -377,9 +432,12 @@ ANNOTATION_KEYWORDS = frozenset(
 _MAX_ERRORS = 20
 
 
-def check_schema_supported(schema: Any, where: str = "#") -> None:
+def check_schema_supported(schema: Any, where: str = "#", root: Any = None) -> None:
     """Raise ``ValueError`` if *schema* uses keywords the built-in
-    validator does not implement (instead of silently ignoring them)."""
+    validator does not implement (instead of silently ignoring them), or a
+    ``$ref`` that does not resolve to a supported schema.  Runs when the
+    bundle loads, so a bad schema never fails on each validation."""
+    root = schema if root is None else root
     if isinstance(schema, bool):
         return
     if not isinstance(schema, dict):
@@ -390,28 +448,39 @@ def check_schema_supported(schema: Any, where: str = "#") -> None:
             f"{where}: unsupported JSON Schema keyword(s) {sorted(unknown)}; the "
             f"built-in validator supports {sorted(SUPPORTED_KEYWORDS)}"
         )
-    ref = schema.get("$ref")
-    if ref is not None and not (isinstance(ref, str) and ref.startswith("#")):
-        raise ValueError(
-            f"{where}: only local $ref ('#/...') is supported, got {ref!r}"
-        )
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        try:
+            if not isinstance(ref, str):
+                raise ValueError(f"$ref must be a string, got {ref!r}")
+            target = _resolve_ref(root, ref)
+        except ValueError as exc:
+            raise ValueError(f"{where}: {exc}") from None
+        if not isinstance(target, bool) and (
+            not isinstance(target, dict)
+            or set(target) - SUPPORTED_KEYWORDS - ANNOTATION_KEYWORDS
+        ):
+            raise ValueError(
+                f"{where}: $ref {ref!r} points at something that is not a "
+                "supported schema"
+            )
     for key in ("properties", "$defs", "definitions"):
         for name, sub in (schema.get(key) or {}).items():
-            check_schema_supported(sub, f"{where}/{key}/{name}")
+            check_schema_supported(sub, f"{where}/{key}/{name}", root)
     for key in ("items", "additionalProperties"):
         if key in schema:
             if isinstance(schema[key], list):
                 raise ValueError(f"{where}/{key}: tuple-form 'items' is not supported")
-            check_schema_supported(schema[key], f"{where}/{key}")
+            check_schema_supported(schema[key], f"{where}/{key}", root)
     for key in ("anyOf", "oneOf", "allOf"):
         for i, sub in enumerate(schema.get(key) or []):
-            check_schema_supported(sub, f"{where}/{key}/{i}")
+            check_schema_supported(sub, f"{where}/{key}/{i}", root)
 
 
 def validate_json_schema(instance: Any, schema: Any) -> list[str]:
     """Validate *instance* against *schema*; return error messages (empty
-    when valid)."""
-    errors: list[str] = []
+    when valid).  NaN and infinite numbers are errors wherever they occur."""
+    errors = [f"{p}: {_NON_FINITE}" for p in non_finite_numbers(instance)]
     _validate(instance, schema, schema, "$", errors)
     return errors[:_MAX_ERRORS]
 
@@ -455,15 +524,48 @@ def _equal(a: Any, b: Any) -> bool:
     return type(a) is type(b) and a == b
 
 
+_ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
+_BAD_ESCAPE = re.compile(r"~(?![01])")
+
+
 def _resolve_ref(root: Any, ref: str) -> Any:
+    """Resolve a local ``$ref``: ``#`` followed by an RFC 6901 JSON Pointer
+    in URI-fragment form.  The pointer is percent-decoded and split on
+    ``/`` keeping empty segments (``#/`` is the ``""`` key); in each token
+    ``~1`` becomes ``/``, then ``~0`` becomes ``~``; array indices are
+    decimal without leading zeros."""
+    if not ref.startswith("#"):
+        raise ValueError(f"only local $ref ('#/...') is supported, got {ref!r}")
+    pointer = unquote(ref[1:])
+    if pointer == "":
+        return root
+    if not pointer.startswith("/"):
+        raise ValueError(
+            f"$ref {ref!r} is not a JSON Pointer (local refs start with '#/')"
+        )
     node = root
-    for part in ref.lstrip("#").split("/"):
-        if not part:
-            continue
-        part = part.replace("~1", "/").replace("~0", "~")
-        if not isinstance(node, dict) or part not in node:
-            raise ValueError(f"unresolvable $ref {ref!r}")
-        node = node[part]
+    for raw in pointer[1:].split("/"):
+        if _BAD_ESCAPE.search(raw):
+            raise ValueError(
+                f"$ref {ref!r}: invalid escape in {raw!r} ('~' is written '~0')"
+            )
+        token = raw.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict):
+            if token not in node:
+                raise ValueError(f"$ref {ref!r} cannot be resolved: no {token!r}")
+            node = node[token]
+        elif isinstance(node, list):
+            if not _ARRAY_INDEX.fullmatch(token) or int(token) >= len(node):
+                raise ValueError(
+                    f"$ref {ref!r} cannot be resolved: no index {token!r} in an "
+                    f"array of {len(node)}"
+                )
+            node = node[int(token)]
+        else:
+            raise ValueError(
+                f"$ref {ref!r} cannot be resolved: cannot descend into a "
+                f"{_json_type(node)} at {token!r}"
+            )
     return node
 
 

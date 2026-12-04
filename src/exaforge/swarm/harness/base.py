@@ -376,15 +376,22 @@ def check_env_passthrough(names: Sequence[str]) -> list[str]:
 
 
 def add_no_proxy(env: dict[str, str], host: str) -> None:
-    """Append *host* to ``no_proxy``/``NO_PROXY`` in *env*.
+    """Exempt *host* from the HTTP proxy in *env*.
 
     Compute nodes reach the internet through an HTTP proxy, and harnesses
     honour ``HTTPS_PROXY``/``HTTP_PROXY`` for their own model calls too:
     without this exemption the call to the vLLM endpoint goes to the proxy,
-    which cannot reach the high-speed-network hostnames.
+    which cannot reach the high-speed-network hostnames.  Clients differ in
+    which of ``no_proxy``/``NO_PROXY`` they read, so the two lists are
+    merged, the host added, and the result written to both.  A ``*`` (no
+    proxy at all) stays the sole value, since ``*,host`` is no wildcard.
     """
+    entries: list[str] = []
     for key in ("no_proxy", "NO_PROXY"):
-        parts = [p.strip() for p in env.get(key, "").split(",") if p.strip()]
-        if host not in parts:
-            parts.append(host)
-        env[key] = ",".join(parts)
+        for part in env.get(key, "").split(","):
+            part = part.strip()
+            if part and part not in entries:
+                entries.append(part)
+    if "*" not in entries and host not in entries:
+        entries.append(host)
+    env["no_proxy"] = env["NO_PROXY"] = "*" if "*" in entries else ",".join(entries)

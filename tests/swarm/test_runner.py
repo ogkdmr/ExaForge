@@ -42,6 +42,13 @@ from tests.swarm.helpers import (
 )
 
 ENDPOINT = "http://node1.hsn.example:8000"
+ALL_ADAPTERS = [
+    OpenClaudeAdapter,
+    ClaudeCodeAdapter,
+    CodexAdapter,
+    PiAdapter,
+    HermesAdapter,
+]
 
 
 def make_runner(
@@ -521,6 +528,23 @@ async def test_codex_output_through_the_runner(
     assert quarantine == []
     assert record["result"] == {"echo": "w-c1"} and record["harness"] == "codex"
     assert record["usage"]["total_tokens"] == 1234
+
+
+@pytest.mark.parametrize("adapter", ALL_ADAPTERS)
+async def test_line_separators_in_the_answer(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str, adapter: type
+) -> None:
+    """Issue #28: the CLIs write non-ASCII raw in their JSON, so an answer
+    can carry U+0085, U+2028 and U+2029, which str.splitlines() takes for
+    line breaks.  Claude-style output (OpenClaude, Claude Code) was then
+    unparseable, and every attempt ended malformed."""
+    runner = make_runner(tmp_path, echo_bundle, adapter(fake_harness), max_retries=0)
+    await runner.run([echo_item("s1", mode="separators")])
+    results, quarantine = outputs(runner)
+    assert quarantine == [], quarantine[0]["reason"] if quarantine else None
+    word = "w-s1"
+    expected = word + "".join(sep + word for sep in "\x85\u2028\u2029")
+    assert results[0]["result"] == {"echo": expected}
 
 
 SECRETS = {

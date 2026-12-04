@@ -493,6 +493,21 @@ class TestClaudeStyleParsing:
         out = json.dumps(json.loads(_claude_envelope()), indent=2)
         assert ClaudeCodeAdapter().parse_result(0, out, "", tmp_path).ok
 
+    @pytest.mark.parametrize("eol", ["\n", "\r\n"])
+    @pytest.mark.parametrize("adapter", [OpenClaudeAdapter(), ClaudeCodeAdapter()])
+    def test_lf_framing(
+        self, adapter: OpenClaudeAdapter, eol: str, tmp_path: Path
+    ) -> None:
+        """Issue #28: the CLIs end the result line with LF and write non-ASCII
+        raw (JSON.stringify), so U+0085, U+2028 and U+2029 can sit inside its
+        strings.  str.splitlines() broke the line at them, and with a banner
+        line before it the result was unparseable.  CRLF still works."""
+        answer = 'one\x85two three {"a": 1}'
+        out = f"banner{eol}{_claude_envelope(result=answer)}{eol}"
+        assert " " in out  # raw, as the CLIs write it
+        result = adapter.parse_result(0, out, "", tmp_path)
+        assert result.ok and not result.malformed and result.answer == answer
+
     @pytest.mark.parametrize(
         "stdout", ["", "garbage {not json", '{"type": "assistant"}']
     )

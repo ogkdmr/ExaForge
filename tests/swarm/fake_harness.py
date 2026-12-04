@@ -20,8 +20,10 @@ Behaviour comes from the prompt (stdin, or ``--query=``):
 (``FAKE_SLEEP=<seconds>`` first), ``hang``, ``crash``, ``malformed``,
 ``is_error``, ``invalid``, ``flaky`` (crash on the first call for this
 prompt; needs ``$FAKE_HARNESS_STATE``), ``orphan`` (leave a same-group
-child and a setsid child behind, then answer), ``big_usage`` and, for
-Hermes, ``reasoning_only`` (a reasoning box on stdout, no final answer).
+child and a setsid child behind, then answer), ``big_usage``,
+``separators`` (the answer's string holds U+0085, U+2028 and U+2029, which
+``str.splitlines()`` takes for line breaks) and, for Hermes,
+``reasoning_only`` (a reasoning box on stdout, no final answer).
 ``hang`` and ``orphan`` write their children's PIDs to ``fake_pids.txt``
 in the working directory.  With ``FAKE_NOISE=<bytes>`` it first writes
 that much junk to stdout; Codex- and Pi-style, ``FAKE_EARLY_USAGE=<n>``
@@ -89,6 +91,10 @@ def config_problem(argv, style):
     else:
         return None
     return None if os.path.isfile(path) else f"no config at {path!r}"
+
+
+#: Plain characters inside a JSON string, but line breaks to str.splitlines().
+SEPARATORS = "\x85\u2028\u2029"
 
 
 def answer_for(prompt):
@@ -312,6 +318,10 @@ def main():
             emit(argv, style, "API Error: 500 simulated", usage, is_error=True)
         elif mode == "invalid":
             answer = json.dumps({"unexpected": True})
+        elif mode == "separators":
+            echo = answer_for(prompt).get("echo", "")
+            separated = echo + "".join(sep + echo for sep in SEPARATORS)
+            answer = json.dumps({"echo": separated}, ensure_ascii=False)
         elif mode == "flaky":
             state = os.environ["FAKE_HARNESS_STATE"]
             marker = os.path.join(state, hashlib.sha1(prompt.encode()).hexdigest())

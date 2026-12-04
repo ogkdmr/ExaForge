@@ -20,13 +20,17 @@ endpoints, which change with every allocation, are recorded only.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import hashlib
+import hmac
 import json
 import logging
 import os
+import secrets
 import socket
+import tempfile
 from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 LOCK_FILE = ".lock"
 MANIFEST_FILE = "run_manifest.json"
+KEY_FILE = ".identity_key"
 
 #: What must match for a run to resume an output directory: what the agents
 #: run (task bundle, items, harness executable, model) and the settings that
@@ -274,3 +279,41 @@ def claim_output_dir(
             "--force-resume: reusing %s despite %s", out_dir, "; ".join(changed)
         )
     record_manifest(out_dir, identity, forced=bool(changed))
+
+
+def output_dir_key(out_dir: Path) -> bytes:
+    """The directory's secret for fingerprinting values in the job identity:
+    32 random bytes, kept ``0600`` in ``<out>/.identity_key`` and made on
+    first use.  It is created atomically (a temp file linked into place), so
+    a concurrent creator's key wins and nobody reads a half-written one."""
+    path = Path(out_dir) / KEY_FILE
+    try:
+        with os.fdopen(open_nofollow(path, os.O_RDONLY), "rb") as fh:
+            key = bytes.fromhex(fh.read().decode("ascii").strip())
+    except FileNotFoundError:
+        pass
+    else:
+        if len(key) != 32:
+            raise ValueError(f"{path} does not hold a 32-byte key")
+        return key
+    fd, tmp = tempfile.mkstemp(dir=str(out_dir), prefix=f"{KEY_FILE}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            os.fchmod(fh.fileno(), FILE_MODE)
+            fh.write(secrets.token_hex(32) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        with contextlib.suppress(FileExistsError):  # another run made it first
+            os.link(tmp, path)
+    finally:
+        os.unlink(tmp)
+    return output_dir_key(out_dir)
+
+
+def fingerprint(key: bytes, value: str | None) -> str | None:
+    """A keyed fingerprint of *value* for the job identity (``None`` when
+    unset): changes are detected, but the manifest never holds the value,
+    and fingerprints cannot be matched across output directories."""
+    if value is None:
+        return None
+    return "hmac-sha256:" + hmac.new(key, value.encode(), "sha256").hexdigest()

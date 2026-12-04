@@ -24,6 +24,8 @@ from exaforge.swarm.outdir import (
     bundle_sha256,
     check_resume,
     file_sha256,
+    fingerprint,
+    output_dir_key,
 )
 from exaforge.swarm.placement.base import Placement, SwarmSetupError
 from exaforge.swarm.private import private_dir, private_open
@@ -126,6 +128,9 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
         metrics_interval_s=metrics.interval_s,
         max_kv_usage=metrics.max_kv_usage,
     )
+    out = Path(job.out_dir)
+    private_dir(out)
+    OutputDirLock(out).check_free()  # fail before writing anything
     try:
         identity = job_identity(
             job,
@@ -134,6 +139,7 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
             harness=harness,
             harness_version=report.version,
             config=config,
+            key=output_dir_key(out),
         )
     except (OSError, ValueError) as exc:
         raise SwarmSetupError(f"Cannot fingerprint the job: {exc}") from None
@@ -150,9 +156,6 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
     unset = [name for name in runner.env_passthrough if name not in os.environ]
     if unset:
         logger.warning("env_passthrough variable(s) not set, so not passed: %s", unset)
-    private_dir(Path(job.out_dir))
-    OutputDirLock(Path(job.out_dir)).check_free()  # fail before writing anything
-    out = Path(job.out_dir)
     check_resume(
         out,
         identity,
@@ -191,6 +194,7 @@ def job_identity(
     harness: HarnessAdapter,
     harness_version: str | None,
     config: RunnerConfig,
+    key: bytes,
 ) -> dict[str, Any]:
     """What makes a job the same job (see
     :data:`~exaforge.swarm.outdir.IDENTITY_FIELDS`): resuming an output
@@ -213,9 +217,15 @@ def job_identity(
         "model": sorted({ep.model for ep in endpoints}),
         "timeout_s": config.timeout_s,
         "max_tokens": config.max_tokens,
-        "env_passthrough": sorted(
-            set(task.manifest.agent.env_passthrough) | set(config.env_passthrough)
-        ),
+        # Each passed-through variable by a keyed fingerprint of its value
+        # (None when unset): a changed value is another job, and the value
+        # itself is never written down.
+        "env_passthrough": {
+            name: fingerprint(key, os.environ.get(name))
+            for name in sorted(
+                set(task.manifest.agent.env_passthrough) | set(config.env_passthrough)
+            )
+        },
         "endpoints": sorted(ep.url for ep in endpoints),
     }
 

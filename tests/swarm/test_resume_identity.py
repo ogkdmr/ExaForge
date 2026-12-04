@@ -452,3 +452,64 @@ def test_a_default_scratch_root_inside_the_bundle_is_refused(
     assert "default scratch root" in text(result) and "outside the bundle" in text(
         result
     )
+
+
+def test_a_changed_passthrough_value_is_refused(
+    job, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review follow-up: the identity held only passthrough names, so a
+    changed value (an API key for another account, say) reused results."""
+    flags = ("--env-passthrough", "NCBI_API_KEY")
+    monkeypatch.setenv("NCBI_API_KEY", "first-secret-value")
+    assert job(*flags).exit_code == 0
+    monkeypatch.setenv("NCBI_API_KEY", "second-secret-value")
+    result = job(*flags)
+    assert result.exit_code == 2 and "env_passthrough" in text(result)
+    monkeypatch.setenv("NCBI_API_KEY", "first-secret-value")
+    assert job(*flags).exit_code == 0  # the same value resumes
+    for path in job.out.iterdir():  # values are fingerprinted, never stored
+        if path.is_file():
+            content = path.read_bytes()
+            assert b"first-secret-value" not in content, path.name
+            assert b"second-secret-value" not in content, path.name
+
+
+def test_setting_a_passthrough_variable_that_was_unset_is_refused(
+    job, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flags = ("--env-passthrough", "NCBI_API_KEY")
+    monkeypatch.delenv("NCBI_API_KEY", raising=False)
+    assert job(*flags).exit_code == 0
+    monkeypatch.setenv("NCBI_API_KEY", "now-set")
+    result = job(*flags)
+    assert result.exit_code == 2 and "env_passthrough" in text(result)
+
+
+def test_the_fingerprint_key_is_private_and_stable(
+    job, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat
+
+    monkeypatch.setenv("NCBI_API_KEY", "v")
+    assert job("--env-passthrough", "NCBI_API_KEY").exit_code == 0
+    key_file = job.out / ".identity_key"
+    first = key_file.read_bytes()
+    assert stat.S_IMODE(key_file.stat().st_mode) == 0o600 and len(first.strip()) == 64
+    assert job("--env-passthrough", "NCBI_API_KEY").exit_code == 0
+    assert key_file.read_bytes() == first
+    manifest = json.loads((job.out / "run_manifest.json").read_text())
+    (fingerprint,) = manifest["env_passthrough"].values()
+    assert fingerprint.startswith("hmac-sha256:")
+
+
+def test_output_dir_key_and_fingerprints(tmp_path: Path) -> None:
+    from exaforge.swarm.outdir import fingerprint, output_dir_key
+
+    key = output_dir_key(tmp_path)
+    assert len(key) == 32 and output_dir_key(tmp_path) == key  # made once, then reused
+    assert fingerprint(key, "a") != fingerprint(key, "b")
+    assert fingerprint(key, None) is None and fingerprint(key, "") is not None
+    other = tmp_path / "other"
+    other.mkdir()
+    assert fingerprint(output_dir_key(other), "a") != fingerprint(key, "a")  # per dir
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]

@@ -12,6 +12,7 @@ import yaml
 from typer.testing import CliRunner
 
 from exaforge.cli import app
+from exaforge.swarm.harness.base import AGENT_CWD
 from exaforge.swarm.scheduler import SwarmEndpoint
 from tests.swarm.helpers import marked_processes, read_jsonl
 
@@ -207,7 +208,7 @@ def test_env_passthrough_flag(
     assert job["env_passthrough"] == ["NCBI_API_KEY", "NOT_SET_HERE"]
     (record,) = read_jsonl(out / "results.jsonl")
     workdir = Path(record["attempt_log"][0]["workdir"])
-    env = json.loads((workdir / "fake_invocation.json").read_text())["env"]
+    env = json.loads((workdir / AGENT_CWD / "fake_invocation.json").read_text())["env"]
     assert env["NCBI_API_KEY"] == "wanted"
     assert "HF_TOKEN" not in env and "hf-secret" not in env.values()
 
@@ -677,7 +678,7 @@ def test_claude_code_max_tokens_beyond_the_context_stops_the_run(
     assert result.exit_code == 0, result.output
     (record,) = read_jsonl(tmp_path / "out2" / "results.jsonl")
     workdir = Path(record["attempt_log"][0]["workdir"])
-    env = json.loads((workdir / "fake_invocation.json").read_text())["env"]
+    env = json.loads((workdir / AGENT_CWD / "fake_invocation.json").read_text())["env"]
     assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "4096"
 
 

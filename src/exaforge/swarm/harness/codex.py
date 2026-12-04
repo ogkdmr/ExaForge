@@ -75,7 +75,7 @@ from exaforge.swarm.harness.base import (
     harness_env,
     require_absolute,
 )
-from exaforge.swarm.harness.streams import STDOUT_FILE, iter_lines, json_event
+from exaforge.swarm.harness.streams import capture_file, iter_lines, json_event
 from exaforge.swarm.private import private_dir, write_private
 
 PROVIDER_ID = "exaforge"
@@ -228,7 +228,7 @@ class CodexAdapter(HarnessAdapter):
         # events with LF and writes non-ASCII raw (serde_json), so both paths
         # split on LF only; str.splitlines() would also split on the U+0085,
         # U+2028 or U+2029 inside a JSON string.
-        stream = workdir / STDOUT_FILE
+        stream = capture_file(workdir)  # the runner's whole stdout
         lines: Iterable[str | None] = (
             iter_lines(stream) if stream.is_file() else stdout.split("\n")
         )

@@ -33,6 +33,7 @@ from exaforge.swarm.harness.base import (
     harness_env,
 )
 from exaforge.swarm.harness.hermes import HERMES_TOOL_NAMES, TOOLSET_TOOLS, TOOLSETS
+from exaforge.swarm.harness.streams import capture_file
 
 EP = EndpointRef("http://x1000c0s0b0n0.hsn.cm.aurora.alcf.anl.gov:8000", "ergo")
 TASK = AgentTask("item-1", "Do the thing.\nWith {braces} intact.", ("Bash", "Read"))
@@ -828,7 +829,9 @@ class TestPiParsing:
         draft = _pi_message("draft", stop="toolUse")
         huge = _pi_message("x" * (1 << 20))
         out = _pi_events(start, draft, start, huge, SETTLED)
-        (tmp_path / "stdout.txt").write_text(out)  # the runner's capture
+        capture = capture_file(tmp_path)  # the runner's capture
+        capture.parent.mkdir()
+        capture.write_text(out)
         result = PiAdapter().parse_result(0, out[-1000:], "", tmp_path)  # a tail
         assert not result.ok and "not read in full" in result.error  # retried
         assert result.meta["oversized_lines_skipped"] == 1

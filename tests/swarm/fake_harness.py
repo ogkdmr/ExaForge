@@ -22,8 +22,10 @@ Behaviour comes from the prompt (stdin, or ``--query=``):
 prompt; needs ``$FAKE_HARNESS_STATE``), ``orphan`` (leave a same-group
 child and a setsid child behind, then answer), ``big_usage``,
 ``separators`` (the answer's string holds U+0085, U+2028 and U+2029, which
-``str.splitlines()`` takes for line breaks) and, for Hermes,
-``reasoning_only`` (a reasoning box on stdout, no final answer).
+``str.splitlines()`` takes for line breaks), ``clobber`` (once it has
+printed its output, clear its working directory and leave its own
+``stdout.txt`` and ``stderr.txt`` there, as a careless agent might) and,
+for Hermes, ``reasoning_only`` (a reasoning box on stdout, no final answer).
 ``hang`` and ``orphan`` write their children's PIDs to ``fake_pids.txt``
 in the working directory.  With ``FAKE_NOISE=<bytes>`` it first writes
 that much junk to stdout; Codex- and Pi-style, ``FAKE_EARLY_USAGE=<n>``
@@ -34,17 +36,19 @@ example) the correct toy JSON; for ``ECHO=<w>`` the JSON ``{"echo": "<w>"}``.
 Like the real CLIs it fails without a usable ``HOME`` directory, and
 without its generated config (``$CODEX_HOME/config.toml``,
 ``<--agent-dir>/models.json``, ``$HERMES_HOME/config.yaml``).
-Every call writes ``fake_invocation.json`` (argv, cwd, prompt and the
-whole environment it got) to the working directory, and appends start/end
-lines to ``$FAKE_HARNESS_LOG`` if set.  The harness environment is
-allowlisted, so tests pass ``FAKE_HARNESS_LOG``/``FAKE_HARNESS_STATE``
-through with ``env_passthrough``.
+Every call writes ``fake_invocation.json`` (argv, cwd and what was in it
+at the start, prompt, and the whole environment it got) to the working
+directory, and appends start/end lines to ``$FAKE_HARNESS_LOG`` if set.
+The harness environment is allowlisted, so tests pass
+``FAKE_HARNESS_LOG``/``FAKE_HARNESS_STATE`` through with
+``env_passthrough``.
 """
 
 import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -231,7 +235,22 @@ def emit_claude(text, usage, is_error):
     return 1 if is_error else 0
 
 
-def emit(argv, style, text, usage, is_error=False):
+def clobber():
+    """A careless agent, after the harness printed its output: it clears its
+    working directory (``rm -rf ./*``) and leaves files of its own named like
+    the runner's capture.  Had the runner kept its capture there, nothing of
+    the harness's output would be left in it."""
+    for entry in os.scandir("."):
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.unlink(entry.path)
+    for name in ("stdout.txt", "stderr.txt"):
+        with open(name, "w") as fh:
+            fh.write(f"the agent's own {name}\n")
+
+
+def emit(argv, style, text, usage, is_error=False, then=None):
     if style == "codex":
         code = emit_codex(argv, text, usage, is_error)
     elif style == "pi":
@@ -241,6 +260,9 @@ def emit(argv, style, text, usage, is_error=False):
     else:
         code = emit_claude(text, usage, is_error)
     sys.stdout.flush()
+    sys.stderr.flush()
+    if then is not None:
+        then()  # after the output is in the files
     sys.exit(code)
 
 
@@ -257,11 +279,13 @@ def main():
     style = style_of(argv)
     prompt = prompt_of(argv, style)
     log("start")
+    cwd_entries = sorted(os.listdir("."))
     with open("fake_invocation.json", "w") as fh:
         json.dump(
             {
                 "argv": argv,
                 "cwd": os.getcwd(),
+                "cwd_entries": cwd_entries,
                 "prompt": prompt,
                 "env": dict(os.environ),
             },
@@ -338,7 +362,7 @@ def main():
         elif mode == "reasoning_only" and style == "hermes":
             # Seen with Ergo: the last turn was reasoning only, no answer.
             sys.exit(emit_hermes(REASONING_BOX, usage, False, final=("", "stop")))
-        emit(argv, style, answer, usage)
+        emit(argv, style, answer, usage, then=clobber if mode == "clobber" else None)
     finally:
         log("end")
 

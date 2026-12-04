@@ -547,9 +547,9 @@ class HermesAdapter(HarnessAdapter):
             error = f"harness reported failure (exit {returncode}): {detail}"[:1000]
         elif problems:
             error = f"incomplete Hermes run (exit 0): {'; '.join(problems)}"[:1000]
-        # The answer is the saved final message, not stdout: -Q still prints
-        # notices there (an auto-repaired tool name, for one).
-        answer = last["content"].strip() if ok and last is not None else None
+        # The answer is the saved final message as it is, not stdout: -Q
+        # still prints notices there (an auto-repaired tool name, for one).
+        answer = last["content"] if ok and last is not None else None
         return HarnessResult(
             ok=ok,
             answer=answer,

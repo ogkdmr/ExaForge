@@ -1345,6 +1345,21 @@ class TestHermesParsing:
         result = HermesAdapter().parse_result(0, stdout, "session_id: s1\n", tmp_path)
         assert result.ok and result.answer == '{"a": 1}'
 
+    def test_answer_whitespace_is_kept(self, tmp_path: Path) -> None:
+        """Leading and trailing whitespace can matter (a schema-free task
+        saves the text as it is); only the emptiness check ignores it."""
+        answer = "  first line\nsecond line\n"
+        _hermes_db(tmp_path / "hermes_home" / "state.db", final=(answer, "stop"))
+        result = HermesAdapter().parse_result(0, answer, "session_id: s1\n", tmp_path)
+        assert result.ok and result.answer == answer
+        _hermes_db(
+            tmp_path / "blank" / "hermes_home" / "state.db", final=(" \n", "stop")
+        )
+        blank = HermesAdapter().parse_result(
+            0, "", "session_id: s1\n", tmp_path / "blank"
+        )
+        assert not blank.ok and "no final answer" in blank.error
+
     def test_answer_is_never_edited(self, tmp_path: Path) -> None:
         """-Q prints the session on stderr only, so a line of the answer
         that looks like it ("session_id: ...") is part of the answer."""

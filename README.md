@@ -125,8 +125,9 @@ or Nix, and no longer supports pip installs. Its own venv keeps its Python
 packages away from the agents' `PATH`. "Verified against a mock" means the real
 CLI ran through `exaforge swarm run` on `examples/toy_echo` against a loopback
 stand-in for vLLM (the opt-in `EXAFORGE_SWARM_REAL_HARNESS=1` test): its shell
-tool ran, nothing but the endpoint was contacted, and its commands got the
-agent's environment. It says nothing about the model or vLLM's API.
+tool ran, it sent no request except to the endpoint and called `connect()` on
+no non-loopback address, and its commands got the agent's environment. It
+says nothing about the model or vLLM's API.
 Codex's sandbox does not work on Aurora (no unprivileged user namespaces), so a
 bundle run there needs `harness_options: {codex: {sandbox: danger-full-access}}`;
 the run checks this and stops before any agent starts.

@@ -17,9 +17,10 @@ rejects a wrong reversal); that the model was offered only the expected
 tools and per-call ``max_tokens``; that the endpoint is reached through
 ``no_proxy`` while every other request the CLI makes goes to a proxy that
 refuses and records it (there must be none), and, under ``strace``, that
-the CLI and everything it starts open no connection but to loopback (the
-endpoint and that proxy), so a CLI that ignores the proxy variables is
-caught too; that inherited tokens never reach the endpoint; and that the
+the CLI and everything it starts call ``connect()`` on no address but
+loopback, so a CLI that ignores the proxy variables is caught too (any
+loopback port passes, and ``sendto()`` without ``connect()`` is not
+traced); that inherited tokens never reach the endpoint; and that the
 agent's shell commands get the agent's environment (a passed-through
 variable, the same ``PATH``, no library paths from a login profile).  It
 does not check the real model or vLLM.
@@ -189,7 +190,7 @@ def test_real_harness_runs_the_toy_task(
             asked = body.get("max_tokens") or body.get("max_completion_tokens")
             assert asked == MAX_OUTPUT
     assert not any(SECRET in str(r["headers"]) for r in requests)
-    assert hostile_env.requests == []  # nothing went anywhere but the endpoint
+    assert hostile_env.requests == []  # no request went to the proxy
     assert marked_processes(results[0]["run_id"]) == []
 
 
@@ -545,8 +546,10 @@ def test_no_connection_but_loopback(
 ) -> None:
     """The refusing proxy only sees traffic that honours the proxy
     variables. Under strace, every IPv4/IPv6 connect() of the CLI and all
-    its children (version check, sandbox probe, agents) must go to loopback,
-    i.e. to the endpoint or that proxy."""
+    its children (version check, sandbox probe, agents) must go to a
+    loopback address. Not covered: the port (any loopback port passes, not
+    only the endpoint's and the proxy's) and datagrams sent with sendto()
+    without connect(), which this does not trace."""
     binary = find_binary(harness)
     if binary is None:
         pytest.skip(f"{harness} is not installed")

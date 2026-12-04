@@ -44,6 +44,7 @@ from exaforge.swarm.harness.codex import CodexAdapter
 from exaforge.swarm.harness.hermes import TOOLSET_TOOLS
 from tests.swarm.helpers import (
     check_swept_child,
+    killing_detached_child,
     marked_processes,
     read_jsonl,
 )
@@ -363,15 +364,18 @@ def test_detached_tool_children_are_swept(
     )
     timeout = 120 if ending == "finished" else 8
     bundle, items = probe_bundle(tmp_path, prompt, harness, binary)
-    with MockEndpoint() as mock:
-        result = swarm_run(
-            tmp_path, bundle, items, harness, binary, mock.port, timeout=timeout
+    with killing_detached_child(pidfile):  # whatever fails below
+        with MockEndpoint() as mock:
+            result = swarm_run(
+                tmp_path, bundle, items, harness, binary, mock.port, timeout=timeout
+            )
+        assert result.exit_code == 0, result.output
+        out = tmp_path / "out"
+        (record,) = read_jsonl(out / "results.jsonl") + read_jsonl(
+            out / "quarantine.jsonl"
         )
-    assert result.exit_code == 0, result.output
-    out = tmp_path / "out"
-    (record,) = read_jsonl(out / "results.jsonl") + read_jsonl(out / "quarantine.jsonl")
-    assert (record["status"] == "timeout") == (ending == "timed_out"), record
-    check_swept_child(pidfile, record["run_id"])  # kills it even if a check fails
+        assert record["status"] == ("ok" if ending == "finished" else "timeout"), record
+        check_swept_child(pidfile, record["run_id"])
 
 
 def test_hermes_temp_files_are_in_the_workdir(

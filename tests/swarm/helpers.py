@@ -8,7 +8,7 @@ import json
 import os
 import signal
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 FAKE_HARNESS = Path(__file__).with_name("fake_harness.py")
@@ -121,6 +121,33 @@ def marked_processes(marker_prefix: str) -> list[int]:
     return found
 
 
+def _kill_detached_child(pidfile: Path) -> None:
+    """SIGKILL the detached test child whose PID starts *pidfile*, if it
+    wrote one and is still that child (its command line runs
+    ``sleep 600``), so a recycled PID is never hit."""
+    try:
+        pid = int(pidfile.read_text().split()[0])
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            ours = b"sleep 600" in fh.read().replace(b"\0", b" ")
+    except (OSError, ValueError, IndexError):
+        return  # it never started, or is gone
+    if ours:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
+@contextlib.contextmanager
+def killing_detached_child(pidfile: Path) -> Iterator[None]:
+    """Run the block, then kill the detached child that wrote its PID to
+    *pidfile*, whatever the block raised.  A test of the runner's sweep
+    runs the swarm, checks its status and calls :func:`check_swept_child`
+    inside it, so no failure leaves the child behind."""
+    try:
+        yield
+    finally:
+        _kill_detached_child(pidfile)
+
+
 def check_swept_child(pidfile: Path, run_id: str) -> None:
     """Assert that the detached child that wrote ``<pid> <marker>`` to
     *pidfile* carried run *run_id*'s cleanup marker and has been killed.
@@ -136,5 +163,4 @@ def check_swept_child(pidfile: Path, run_id: str) -> None:
         assert wait_until(lambda: not is_alive(pid)), f"detached child {pid} survived"
         assert marked_processes(run_id) == []
     finally:
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGKILL)
+        _kill_detached_child(pidfile)

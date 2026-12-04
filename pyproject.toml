@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-aegis = ["aegis @ git+https://github.com/ogkdmr/Aegis.git@e8704d52e3170c6900c7bff02c80292a7d795a7a"]
+aegis = ["aegis @ git+https://github.com/ogkdmr/Aegis.git@2dd157e21a49a2b5507bc85587e1d4b273b0aed9"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",

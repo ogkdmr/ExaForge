@@ -1,9 +1,9 @@
 """OpenAI Codex CLI adapter (Responses API endpoint), issue #20.
 
-Status: **mock-verified** with Codex CLI 0.173.0 (``npm install -g
-@openai/codex@0.173.0``) against a local mock of ``/v1/responses``: the
-``exec_command`` tool ran and the answer was right; endpoint verification
-(vLLM ``/v1/responses`` with Ergo) is pending.
+Status: **verified** with Codex CLI 0.173.0 (``npm install -g
+@openai/codex@0.173.0``) against vLLM 0.26.1 ``/v1/responses`` with Ergo
+on Aurora (toy swarm 8/8; jobs 9159674 and 9159732), after a local mock
+of ``/v1/responses`` (the ``exec_command`` tool ran, the answer was right).
 
 Each agent gets an empty ``HOME`` and its own ``CODEX_HOME`` inside its
 workdir, holding a generated ``config.toml``:
@@ -133,8 +133,8 @@ class CodexAdapter(HarnessAdapter):
     name = "codex"
     default_binary = "codex"
     verification = (
-        "mock-verified (Codex CLI 0.173.0 against a local /v1/responses mock); "
-        "endpoint verification pending (vLLM /v1/responses with Ergo)"
+        "verified: toy swarm 8/8 against vLLM 0.26.1 /v1/responses with Ergo "
+        "on Aurora (Codex CLI 0.173.0; jobs 9159674, 9159732)"
     )
     install_hint = "Install with `npm install -g @openai/codex@0.173.0`."
 

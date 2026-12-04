@@ -1,10 +1,10 @@
 """Pi coding agent adapter (OpenAI chat-completions endpoint), issue #8.
 
-Status: **mock-verified** with Pi 1.8.0 (``npm install -g
+Status: **verified** with Pi 1.8.0 (``npm install -g
 @earendil-works/pi-coding-agent@1.8.0``; the older ``@mariozechner`` package
-is deprecated) against a local chat-completions mock: the ``bash`` tool ran
-and the answer was right; endpoint verification (vLLM with Ergo) is
-pending.
+is deprecated) against vLLM 0.26.1 chat completions with Ergo on Aurora
+(toy swarm 8/8; jobs 9159674 and 9159732), after a local chat-completions
+mock (the ``bash`` tool ran, the answer was right).
 
 Each agent gets an empty ``HOME`` and its own Pi config directory
 (``--agent-dir``) inside its workdir, holding a generated ``models.json``
@@ -148,8 +148,8 @@ class PiAdapter(HarnessAdapter):
     name = "pi"
     default_binary = "pi"
     verification = (
-        "mock-verified (Pi 1.8.0 against a local chat-completions mock); "
-        "endpoint verification pending (vLLM with Ergo)"
+        "verified: toy swarm 8/8 against vLLM 0.26.1 with Ergo on Aurora "
+        "(Pi 1.8.0; jobs 9159674, 9159732)"
     )
     install_hint = (
         "Install with `npm install -g @earendil-works/pi-coding-agent@1.8.0`."

@@ -113,9 +113,9 @@ exaforge swarm run --bundle examples/toy_echo --items examples/toy_echo/items.js
 |---|---|---|---|
 | `openclaude` | OpenAI chat completions (`/v1`) | `npm install -g @gitlawb/openclaude` (0.1.7) | Verified on Aurora: vLLM gpt-oss-120b, and the toy swarm against Ergo (8/8) |
 | `claude_code` | Anthropic Messages (`/v1/messages`) | [Claude Code](https://docs.claude.com/en/docs/claude-code) (2.1.335) | Verified on Aurora: the toy swarm against Ergo (8/8) |
-| `codex` | OpenAI Responses (`/v1/responses`) | `npm install -g @openai/codex@0.173.0` | Toy swarm 8/8 against a local mock of the API; **endpoint verification pending** (vLLM + Ergo) |
-| `pi` | OpenAI chat completions (`/v1`) | `npm install -g @earendil-works/pi-coding-agent@1.8.0` | Toy swarm 8/8 against a local mock; **endpoint verification pending** |
-| `hermes` | OpenAI chat completions (`/v1`) | `uv venv --seed --python 3.13 ~/.venvs/hermes-agent && ~/.venvs/hermes-agent/bin/pip install hermes-agent==0.19.0`, then `--harness-bin ~/.venvs/hermes-agent/bin/hermes` | Toy swarm 8/8 against a local mock; **endpoint verification pending** |
+| `codex` | OpenAI Responses (`/v1/responses`) | `npm install -g @openai/codex@0.173.0` | Verified on Aurora: the toy swarm against Ergo (8/8), after a local mock of the API |
+| `pi` | OpenAI chat completions (`/v1`) | `npm install -g @earendil-works/pi-coding-agent@1.8.0` | Verified on Aurora: the toy swarm against Ergo (8/8), after a local mock |
+| `hermes` | OpenAI chat completions (`/v1`) | `uv venv --seed --python 3.13 ~/.venvs/hermes-agent && ~/.venvs/hermes-agent/bin/pip install hermes-agent==0.19.0`, then `--harness-bin ~/.venvs/hermes-agent/bin/hermes` | Verified on Aurora: the toy swarm against Ergo (8/8), after a local mock |
 
 The `npm` installs go into your Node prefix (here nvm's). `@openai/codex@0.174.0`
 was published without its Linux binary, hence the pin. The `@mariozechner/pi-coding-agent`

@@ -275,7 +275,8 @@ def test_missing_codex_binary_is_reported(tmp_path: Path, endpoints_txt: Path) -
         "m",
     )
     assert result.exit_code == 2
-    assert "not found on PATH" in result.output and "mock-verified" in result.output
+    out = " ".join(result.output.split())  # undo the console's line wrapping
+    assert "not found on PATH" in out and "(adapter status: verified:" in out
     assert not (tmp_path / "out" / "results.jsonl").exists()  # nothing started
 
 

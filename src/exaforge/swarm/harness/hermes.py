@@ -1,9 +1,10 @@
 """Hermes Agent adapter (Nous Research; OpenAI chat-completions endpoint),
 issue #9.
 
-Status: **mock-verified** with Hermes Agent 0.19.0 against a local
-chat-completions mock: the ``terminal`` tool ran and the answer was right;
-endpoint verification (vLLM with Ergo) is pending.  0.19.0 is the last
+Status: **verified** with Hermes Agent 0.19.0 against vLLM 0.26.1 chat
+completions with Ergo on Aurora (toy swarm 8/8; jobs 9159674 and 9159732),
+after a local chat-completions mock (the ``terminal`` tool ran, the answer
+was right).  0.19.0 is the last
 release on PyPI (``pip install hermes-agent==0.19.0`` into its own venv);
 newer releases ship only through Nous's installer, Docker or Nix, and
 upstream no longer supports pip installs.
@@ -300,8 +301,8 @@ class HermesAdapter(HarnessAdapter):
     name = "hermes"
     default_binary = "hermes"
     verification = (
-        "mock-verified (Hermes Agent 0.19.0 against a local chat-completions "
-        "mock); endpoint verification pending (vLLM with Ergo)"
+        "verified: toy swarm 8/8 against vLLM 0.26.1 with Ergo on Aurora "
+        "(Hermes Agent 0.19.0; jobs 9159674, 9159732)"
     )
     install_hint = (
         "Install it into its own venv (`uv venv --seed --python 3.13 "

@@ -1454,9 +1454,8 @@ class TestHealthcheck:
     def test_missing_binary_is_reported_clearly(self) -> None:
         report = CodexAdapter("definitely-not-a-codex-binary").healthcheck()
         assert not report.ok
-        assert (
-            "not found on PATH" in report.message and "mock-verified" in report.message
-        )
+        assert "not found on PATH" in report.message
+        assert f"(adapter status: {CodexAdapter.verification})" in report.message
         assert "npm install -g @openai/codex@0.173.0" in report.message
 
     def test_fake_binary(self, fake_harness: str) -> None:

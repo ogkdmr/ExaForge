@@ -71,7 +71,10 @@ What the mock showed, and why the settings are what they are:
   ``bash -lic``, so ``/etc/profile`` (Lmod on Aurora) would replace
   ``PATH`` and add ``LD_LIBRARY_PATH``/``PYTHONPATH`` and module
   functions.  The agent's generated ``~/.bash_profile`` (also named in
-  ``terminal.shell_init_files``) puts back its own environment.
+  ``terminal.shell_init_files``) puts back its own environment.  Hermes
+  starts background commands with ``$SHELL`` instead whenever that is an
+  sh-like shell (``sh``, ``dash``, ``zsh``, ...), which would not read that
+  file, so ``SHELL`` is always bash, even when a task passes it through.
 """
 
 from __future__ import annotations
@@ -80,6 +83,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import time
 from collections.abc import Sequence
@@ -419,6 +423,9 @@ class HermesAdapter(HarnessAdapter):
         hermes_home.mkdir(parents=True, exist_ok=True)
         env = self.base_env(task, endpoint, workdir)
         env["HERMES_HOME"] = str(hermes_home)
+        # The bash Hermes runs foreground commands with; only bash reads the
+        # profile below, and Hermes starts background ones with $SHELL.
+        env["SHELL"] = shutil.which("bash", path=env.get("PATH")) or "/bin/bash"
         env_script = Path(env["HOME"]) / ENV_SCRIPT
         write_private(env_script, restore_env_script(env))  # holds credentials
         env[KEY_ENV] = self.api_key  # in the environment only, not in a file

@@ -299,6 +299,35 @@ def test_background_commands_get_the_agent_environment(
     assert hostile_env.requests == []
 
 
+def test_hermes_background_shell_is_bash(
+    tmp_path: Path, hostile_env: DenyProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hermes runs background commands with `$SHELL -lic` for any sh-like
+    $SHELL; with SHELL=/bin/sh passed through, /etc/profile would change
+    PATH and the agent's ~/.bash_profile would not undo it."""
+    binary = find_binary("hermes")
+    if binary is None:
+        pytest.skip("hermes is not installed")
+    monkeypatch.setenv("EXAFORGE_TEST_PASSTHROUGH", "passed-through-42")
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    prompt = BACKGROUND_PROMPT.replace("OUT", str(tmp_path / "background.txt"))
+    bundle, items = probe_bundle(
+        tmp_path,
+        prompt,
+        "hermes",
+        binary,
+        env_passthrough=["EXAFORGE_TEST_PASSTHROUGH", "SHELL"],
+    )
+    with MockEndpoint() as mock:
+        result = swarm_run(tmp_path, bundle, items, "hermes", binary, mock.port)
+    assert result.exit_code == 0, result.output
+    (record,) = read_jsonl(tmp_path / "out" / "results.jsonl")
+    passed, path, ld_path = json.loads(record["result"])["reversed"].split("|")
+    assert passed == "passed-through-42"
+    assert path.endswith(os.environ["PATH"]), path
+    assert ld_path == "unset"
+
+
 # The child leaves the harness's process group with a double fork and
 # setsid(), records its PID and the marker it inherited, and sleeps. The
 # detach is Python inside quotes because Hermes refuses commands that use

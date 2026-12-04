@@ -891,10 +891,26 @@ class TestHermes:
         assert env["HERMES_HOME"] == str(tmp_path / "hermes_home")
         assert env["EXAFORGE_SWARM_API_KEY"] == "dummy"
         assert env["HOME"] == str(tmp_path / "home")
-        adapter_keys = {"HOME", "HERMES_HOME", "EXAFORGE_SWARM_API_KEY"}
+        adapter_keys = {"HOME", "HERMES_HOME", "EXAFORGE_SWARM_API_KEY", "SHELL"}
         assert inherited_keys(env, adapter_keys) == set()
         assert_no_secret_leaks(env)
         assert_proxy_exempt(env)
+
+    def test_shell_is_always_bash(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Hermes starts background commands with `$SHELL -lic` whenever
+        $SHELL is an sh-like shell (sh, dash, zsh, ...), and only bash reads
+        the ~/.bash_profile that undoes /etc/profile: a SHELL passed through
+        must not win."""
+        monkeypatch.setenv("SHELL", "/bin/sh")
+        passed = AgentTask("i", "p", ("Bash",), env_passthrough=("SHELL",))
+        for i, task in enumerate([passed, AgentTask("i", "p", ("Bash",))]):
+            env = HermesAdapter().build_command(task, EP, tmp_path / str(i)).env
+            assert Path(env["SHELL"]).name == "bash", env["SHELL"]
+            assert os.access(env["SHELL"], os.X_OK)
+            profile = (tmp_path / str(i) / "home" / ".bash_profile").read_text()
+            assert f"export SHELL={env['SHELL']}" in profile  # commands see it too
 
     def test_terminal_gets_the_agent_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

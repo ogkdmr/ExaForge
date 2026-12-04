@@ -66,6 +66,7 @@ import yaml
 
 from exaforge.swarm.harness.base import (
     DUMMY_API_KEY,
+    MARKER_ENV,
     AgentTask,
     EndpointRef,
     HarnessAdapter,
@@ -139,12 +140,18 @@ def hermes_toolsets(tools: Sequence[str]) -> list[str]:
 
 def restore_env_script(env: dict[str, str]) -> str:
     """A bash snippet that drops what a login profile exported and
-    re-exports *env* (sourced by Hermes before its environment snapshot)."""
+    re-exports *env* (sourced by Hermes before its environment snapshot).
+
+    The runner's cleanup marker (:data:`MARKER_ENV`) is set only after this
+    script is written, so it is kept as the shell has it: commands started
+    from the snapshot must still carry it for the runner's sweep."""
     lines = [
         "# Written by ExaForge. Hermes snapshots a login shell for its terminal",
         "# tool, and /etc/profile may replace PATH or add library paths (Lmod",
-        "# on Aurora); put back the environment the agent was started with.",
-        "unset $(compgen -e) 2>/dev/null",
+        "# on Aurora); put back the environment the agent was started with,",
+        f"# keeping the runner's cleanup marker ({MARKER_ENV}).",
+        f'for __v in $(compgen -e); do [ "$__v" = {MARKER_ENV} ] || unset "$__v"; done',
+        "unset __v",
     ]
     lines += [f"export {k}={shlex.quote(v)}" for k, v in sorted(env.items())]
     return "\n".join(lines) + "\n"
@@ -162,7 +169,8 @@ class HermesAdapter(HarnessAdapter):
     install_hint = (
         "Install it into its own venv (`uv venv --seed --python 3.13 "
         "~/.venvs/hermes-agent && ~/.venvs/hermes-agent/bin/pip install "
-        "hermes-agent==0.19.0`) and pass --harness-bin ~/.venvs/hermes-agent/bin/hermes."
+        "hermes-agent==0.19.0`) and pass "
+        "--harness-bin ~/.venvs/hermes-agent/bin/hermes."
     )
 
     def __init__(

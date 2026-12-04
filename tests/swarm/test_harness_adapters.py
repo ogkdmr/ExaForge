@@ -834,6 +834,24 @@ class TestHermes:
         assert seen["ODD_VALUE"] == odd_value
         assert "dummy" not in script.read_text()
 
+    def test_env_script_keeps_the_cleanup_marker(self, tmp_path: Path) -> None:
+        """The runner adds EXAFORGE_SWARM_AGENT after build_command() wrote
+        the script, so the script cannot list it: it must keep the value the
+        shell already has, or commands started from Hermes's snapshot would
+        lose the marker the runner's sweep looks for."""
+        HermesAdapter().build_command(TASK, EP, tmp_path)
+        script = tmp_path / "hermes_home" / "agent_env.sh"
+        marker = "20261204-000000-abcdef/item-1-12345678/1"
+        probe = f'. "{script}"; printf %s "$EXAFORGE_SWARM_AGENT"'
+        out = subprocess.run(
+            ["/bin/bash", "-c", probe],
+            env={"PATH": "/usr/bin:/bin", "EXAFORGE_SWARM_AGENT": marker},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert out == marker
+
     def test_update_check_cache(self, tmp_path: Path) -> None:
         adapter = HermesAdapter()
         adapter.build_command(TASK, EP, tmp_path / "a")

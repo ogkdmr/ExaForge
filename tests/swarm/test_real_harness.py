@@ -24,9 +24,11 @@ paths from a login profile).  It does not check the real model or vLLM.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
+import signal
 from pathlib import Path
 
 import pytest
@@ -35,7 +37,7 @@ from typer.testing import CliRunner
 
 from exaforge.cli import app
 from exaforge.swarm.harness.codex import CodexAdapter
-from tests.swarm.helpers import marked_processes, read_jsonl
+from tests.swarm.helpers import is_alive, marked_processes, read_jsonl, wait_until
 from tests.swarm.mock_endpoint import MODEL, DenyProxy, MockEndpoint
 
 pytestmark = pytest.mark.skipif(
@@ -87,7 +89,13 @@ def harness_options(harness: str, binary: str) -> dict:
 
 
 def swarm_run(
-    tmp_path: Path, bundle: Path, items: Path, harness: str, binary: str, port: int
+    tmp_path: Path,
+    bundle: Path,
+    items: Path,
+    harness: str,
+    binary: str,
+    port: int,
+    timeout: float = 120,
 ):
     endpoints = tmp_path / "aegis_endpoints.txt"
     endpoints.write_text(f"127.0.0.1:{port}\n")
@@ -111,7 +119,7 @@ def swarm_run(
             "--limit",
             "4",
             "--timeout",
-            "120",
+            str(timeout),
             "--out",
             str(tmp_path / "out"),
             "--workdir-root",
@@ -184,6 +192,26 @@ Run: printf '%s|%s|%s' "$EXAFORGE_TEST_PASSTHROUGH" "$PATH" "${LD_LIBRARY_PATH-u
 """
 
 
+def probe_bundle(
+    tmp_path: Path, prompt: str, harness: str, binary: str, **agent: object
+) -> tuple[Path, Path]:
+    """A one-item bundle (no schema) whose prompt the mock acts on, and its
+    items file."""
+    bundle = tmp_path / "probe"
+    bundle.mkdir()
+    (bundle / "prompt.md").write_text(prompt)
+    manifest = {
+        "name": "probe",
+        "prompt": {"template": "prompt.md", "fields": {"id": "id", "word": "word"}},
+        "agent": {"tools": ["Bash"], "timeout_s": 120, "max_retries": 0, **agent},
+        "harness_options": harness_options(harness, binary),
+    }
+    (bundle / "task.yaml").write_text(yaml.safe_dump(manifest))
+    items = tmp_path / "items.jsonl"
+    items.write_text(json.dumps({"id": "probe-1", "word": "probe"}) + "\n")
+    return bundle, items
+
+
 @pytest.mark.parametrize("harness", sorted(HARNESSES))
 def test_agent_commands_get_the_agent_environment(
     tmp_path: Path,
@@ -196,29 +224,13 @@ def test_agent_commands_get_the_agent_environment(
         pytest.skip(f"{harness} is not installed")
     monkeypatch.setenv("EXAFORGE_TEST_PASSTHROUGH", "passed-through-42")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/must/not/reach/agents")
-    bundle = tmp_path / "probe"
-    bundle.mkdir()
-    (bundle / "prompt.md").write_text(PROBE_PROMPT)
-    (bundle / "task.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "name": "env_probe",
-                "prompt": {
-                    "template": "prompt.md",
-                    "fields": {"id": "id", "word": "word"},
-                },
-                "agent": {
-                    "tools": ["Bash"],
-                    "timeout_s": 120,
-                    "max_retries": 0,
-                    "env_passthrough": ["EXAFORGE_TEST_PASSTHROUGH"],
-                },
-                "harness_options": harness_options(harness, binary),
-            }
-        )
+    bundle, items = probe_bundle(
+        tmp_path,
+        PROBE_PROMPT,
+        harness,
+        binary,
+        env_passthrough=["EXAFORGE_TEST_PASSTHROUGH"],
     )
-    items = tmp_path / "items.jsonl"
-    items.write_text(json.dumps({"id": "probe-1", "word": "probe"}) + "\n")
     with MockEndpoint() as mock:
         result = swarm_run(tmp_path, bundle, items, harness, binary, mock.port)
     assert result.exit_code == 0, result.output
@@ -230,3 +242,57 @@ def test_agent_commands_get_the_agent_environment(
     assert path.endswith(os.environ["PATH"]), path
     assert ld_path == "unset"
     assert hostile_env.requests == []
+
+
+# The child leaves the harness's process group with a double fork and
+# setsid(), records its PID and the marker it inherited, and sleeps. The
+# detach is Python inside quotes because Hermes refuses commands that use
+# setsid/nohup/disown or '&' directly; stdio is redirected so no harness
+# waits on the child for the command's output.
+DETACHED = (
+    'python3 -c "import os, sys; os.fork() and os._exit(0); os.setsid(); '
+    "os.execvp('sh', ['sh', '-c', sys.argv[1]])\" "
+    "'echo \"$$ $EXAFORGE_SWARM_AGENT\" > {pidfile}; exec sleep 600' "
+    "</dev/null >/dev/null 2>&1"
+)
+
+
+@pytest.mark.parametrize("ending", ["finished", "timed_out"])
+@pytest.mark.parametrize("harness", sorted(HARNESSES))
+def test_detached_tool_children_are_swept(
+    tmp_path: Path, hostile_env: DenyProxy, harness: str, ending: str
+) -> None:
+    """A command the agent starts in a new session (``setsid``) leaves the
+    harness's process group, so only the runner's sweep for the attempt's
+    ``EXAFORGE_SWARM_AGENT`` marker can find it.  The child must carry the
+    marker and be gone when the attempt ends, whether the harness finished by
+    itself or was killed at the wall-clock limit."""
+    binary = find_binary(harness)
+    if binary is None:
+        pytest.skip(f"{harness} is not installed")
+    pidfile = tmp_path / "detached.txt"
+    blocker = "echo spawned" if ending == "finished" else "sleep 600"
+    prompt = (
+        "# Detached child probe\nItem: {id}\nWord: {word}\n"
+        f"Run: {DETACHED.format(pidfile=pidfile)}; {blocker}\n"
+    )
+    timeout = 120 if ending == "finished" else 8
+    bundle, items = probe_bundle(tmp_path, prompt, harness, binary)
+    with MockEndpoint() as mock:
+        result = swarm_run(
+            tmp_path, bundle, items, harness, binary, mock.port, timeout=timeout
+        )
+    assert result.exit_code == 0, result.output
+    out = tmp_path / "out"
+    (record,) = read_jsonl(out / "results.jsonl") + read_jsonl(out / "quarantine.jsonl")
+    assert (record["status"] == "timeout") == (ending == "timed_out"), record
+    fields = pidfile.read_text().split()  # the child really started
+    assert len(fields) == 2, f"no marker in the detached child's environment: {fields}"
+    pid, marker = int(fields[0]), fields[1]
+    try:
+        assert marker.startswith(f"{record['run_id']}/"), marker
+        assert wait_until(lambda: not is_alive(pid)), f"detached child {pid} survived"
+        assert marked_processes(record["run_id"]) == []
+    finally:  # never leave the sleeper behind, even when the test fails
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)

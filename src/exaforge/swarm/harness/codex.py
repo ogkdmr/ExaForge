@@ -88,6 +88,7 @@ _PROBE_MARK = "exaforge-codex-sandbox-ok"
 _SWARM_SETTINGS = """\
 approval_policy = "never"
 allow_login_shell = false
+project_doc_max_bytes = 0
 web_search = "disabled"
 check_for_update_on_startup = false
 

@@ -251,6 +251,7 @@ class TestClaudeCode:
         ):
             assert env[var] == "1", var
         assert env["ENABLE_TOOL_SEARCH"] == "false"
+        assert env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"  # no CLAUDE.md above
         home = tmp_path / "home"
         assert env["HOME"] == str(home) and home.is_dir()
         assert env["CLAUDE_CONFIG_DIR"] == str(home / ".claude")
@@ -272,6 +273,7 @@ class TestClaudeCode:
             "DISABLE_ERROR_REPORTING",
             "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
             "ENABLE_TOOL_SEARCH",
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
         }
         assert inherited_keys(env, adapter_keys) == set()
         assert_no_secret_leaks(env)
@@ -342,6 +344,9 @@ class TestCodex:
         assert config["check_for_update_on_startup"] is False
         assert config["analytics"] == config["feedback"] == {"enabled": False}
         assert config["history"] == {"persistence": "none"}
+        # No AGENTS.md from the workdir or above it (Codex reads them up to
+        # the repository root): 0 bytes of project instructions.
+        assert config["project_doc_max_bytes"] == 0
         assert "model_context_window" not in config  # unknown without preflight
 
     def test_context_window_from_preflight(self, tmp_path: Path) -> None:

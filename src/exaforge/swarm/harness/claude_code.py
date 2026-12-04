@@ -77,6 +77,9 @@ _QUIET_VARS = {
     "DISABLE_ERROR_REPORTING": "1",
     "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     "ENABLE_TOOL_SEARCH": "false",
+    # No CLAUDE.md/CLAUDE.local.md from the workdir or any directory above it
+    # (a workdir root inside a repository would otherwise steer every agent).
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
 }
 
 

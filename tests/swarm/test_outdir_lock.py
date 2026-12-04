@@ -127,3 +127,25 @@ def test_a_lock_file_of_another_user_is_refused(
         outdir.OutputDirLock(out),
     ):
         pass
+
+
+@pytest.mark.parametrize("failing", ["ftruncate", "pwrite"])
+def test_a_failed_holder_write_releases_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """Review follow-up: if writing the holder line failed (disk full), the
+    descriptor leaked and kept the lock for the life of the process."""
+    import exaforge.swarm.outdir as outdir
+
+    out = tmp_path / "out"
+    out.mkdir()
+
+    def disk_full(*args: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(outdir.os, failing, disk_full)
+    with pytest.raises(OSError, match="No space left"), outdir.OutputDirLock(out):
+        pass
+    monkeypatch.undo()
+    with outdir.OutputDirLock(out):  # free again: the descriptor was closed
+        pass

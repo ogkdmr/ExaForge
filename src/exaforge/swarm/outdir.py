@@ -106,12 +106,13 @@ class OutputDirLock:
             )
             return self
         started = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        os.ftruncate(fd, 0)
-        os.pwrite(
-            fd,
-            f"pid {os.getpid()} on {socket.gethostname()} since {started}\n".encode(),
-            0,
-        )
+        holder = f"pid {os.getpid()} on {socket.gethostname()} since {started}\n"
+        try:
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, holder.encode(), 0)
+        except BaseException:
+            os.close(fd)  # releases the lock: never keep it on a failed start
+            raise
         self._fd = fd
         return self
 

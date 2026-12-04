@@ -17,7 +17,8 @@ where it can, and a ``Then: <command>`` line adds a second shell call
 whose output becomes the answer.  ``Reasoning: yes`` adds reasoning (as
 vLLM's reasoning parsers return it) to the answer, ``Final: empty`` makes
 the final chat completion reasoning only, without an answer, and
-``Final: truncated`` cuts it off at the token limit.  A request that
+``Final: truncated`` cuts it off at the token limit, and ``ToolName:
+<name>`` calls the shell tool by that (wrong) name.  A request that
 offers no shell tool (a harness's title or summary call) gets a short
 text answer.  Like vLLM, streamed chat completions carry usage only when
 ``stream_options`` asks for it.  Every request is recorded in
@@ -126,7 +127,10 @@ def _plan(
     if len(tool_outputs) < len(steps):
         background = not tool_outputs and re.search(r"^Background: yes$", text, re.M)
         call = _shell_call(tools, steps[len(tool_outputs)], bool(background))
-        return (call, "") if call else (None, "mock: no shell tool offered")
+        if not call:
+            return None, "mock: no shell tool offered"
+        renamed = re.search(r"^ToolName: (\S+)$", text, re.M)  # a model's typo
+        return (renamed.group(1) if renamed else call[0], call[1]), ""
     answer = {
         "id": item.group(1),
         "word": word.group(1),

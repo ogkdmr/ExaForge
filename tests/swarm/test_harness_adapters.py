@@ -841,9 +841,12 @@ class TestHermes:
         assert config["lsp"] == {"enabled": False}
         # No reasoning box on stdout, which carries the answer.
         assert config["display"] == {"show_reasoning": False}
+        # redact_secrets would rewrite secret-looking text ("token": ...)
+        # in the saved answer, which is where the answer is read from.
         assert config["security"] == {
             "allow_lazy_installs": False,
             "tirith_enabled": False,
+            "redact_secrets": False,
         }
 
     def test_model_is_told_its_tool_names(self, tmp_path: Path) -> None:
@@ -1119,6 +1122,14 @@ class TestHermesParsing:
         assert result.ok is ok and result.meta["turn_exit_reason"] == reason
         if not ok:
             assert f"ended the turn early: {reason}" in result.error
+
+    def test_answer_is_the_saved_message_not_stdout(self, tmp_path: Path) -> None:
+        """Hermes prints notices on stdout even with -Q (an auto-repaired
+        tool name, for one); the answer is the saved final message."""
+        _hermes_db(tmp_path / "hermes_home" / "state.db", final=('{"a": 1}', "stop"))
+        stdout = "\u26a0 Auto-repaired tool name 'TERMINAL' -> 'terminal'\n{\"a\": 1}\n"
+        result = HermesAdapter().parse_result(0, stdout, "session_id: s1\n", tmp_path)
+        assert result.ok and result.answer == '{"a": 1}'
 
     def test_answer_is_never_edited(self, tmp_path: Path) -> None:
         """-Q prints the session on stderr only, so a line of the answer

@@ -495,3 +495,32 @@ def test_no_connection_but_loopback(
     elsewhere = sorted({f"{a}:{p}" for a, p in calls if a not in LOOPBACK})
     assert elsewhere == [], f"{harness} connected to {elsewhere}"
     assert hostile_env.requests == []
+
+
+@pytest.mark.parametrize(
+    "lines, reversed_",
+    [
+        # Hermes repairs the name and says so on stdout, even with -Q.
+        ("ToolName: TERMINAL\n", "eborp"),
+        # Hermes redacts secret-looking text in tool output and saved answers.
+        (
+            "Run: printf %s ghp_abcdefghijklmnopqrstuvwxyz0123456789\n",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        ),
+    ],
+)
+def test_hermes_answer_is_exactly_the_models(
+    tmp_path: Path, hostile_env: DenyProxy, lines: str, reversed_: str
+) -> None:
+    """The answer Hermes saves is the model's final message, unchanged: no
+    stdout notice in it, and no redaction of what the tool returned."""
+    binary = find_binary("hermes")
+    if binary is None:
+        pytest.skip("hermes is not installed")
+    prompt = "# Exact answer\nItem: {id}\nWord: {word}\n" + lines
+    bundle, items = probe_bundle(tmp_path, prompt, "hermes", binary)
+    with MockEndpoint() as mock:
+        result = swarm_run(tmp_path, bundle, items, "hermes", binary, mock.port)
+    assert result.exit_code == 0, result.output
+    (record,) = read_jsonl(tmp_path / "out" / "results.jsonl")
+    assert json.loads(record["result"])["reversed"] == reversed_  # nothing but the JSON

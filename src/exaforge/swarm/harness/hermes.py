@@ -19,9 +19,12 @@ per-call ``max_tokens``, and the toolsets from ``agent.tools``.  Then::
 
 What the mock showed, and why the settings are what they are:
 
-* ``-Q`` prints only the final answer on stdout and ``session_id: <id>``
-  on stderr (output without that stderr line is treated as malformed; the
-  answer is never edited); the exit code is
+* ``-Q`` prints the final answer on stdout, with any notices Hermes still
+  prints there (an auto-repaired tool name, for one), and
+  ``session_id: <id>`` on stderr (output without that stderr line is
+  treated as malformed).  The answer is the session's saved final message,
+  never stdout; Hermes's secret redaction is off, as it would rewrite
+  secret-looking text in that message and in tool output.  The exit code is
   0 on success, 1 when the run failed (the error then replaces the answer
   on stdout).  Token usage, API calls and tool calls are read from the
   session's row in ``HERMES_HOME/state.db``.
@@ -154,7 +157,14 @@ _SWARM_SETTINGS: dict[str, Any] = {
     "curator": {"enabled": False},
     "model_catalog": {"enabled": False},
     "lsp": {"enabled": False},
-    "security": {"allow_lazy_installs": False, "tirith_enabled": False},
+    # redact_secrets would rewrite secret-looking text (JSON fields named
+    # token or api_key, key prefixes) in tool output and in the saved
+    # answer, which is where the answer is read from.
+    "security": {
+        "allow_lazy_installs": False,
+        "tirith_enabled": False,
+        "redact_secrets": False,
+    },
     # -Q still prints a "Reasoning" box for reasoning models (Ergo, gpt-oss),
     # on stdout, which must carry the answer alone.
     "display": {"show_reasoning": False},
@@ -445,7 +455,7 @@ class HermesAdapter(HarnessAdapter):
             problems.append("the session ended with tool calls still pending")
         elif last.get("finish_reason") == "length":
             problems.append("the answer was cut off at the output token limit")
-        elif not text or not (last.get("content") or "").strip():
+        elif not (last.get("content") or "").strip():
             problems.append("Hermes returned no final answer")
         if reason is not None and not (
             reason.startswith("text_response(") and "finish_reason=length" not in reason
@@ -458,9 +468,12 @@ class HermesAdapter(HarnessAdapter):
             error = f"harness reported failure (exit {returncode}): {detail}"[:1000]
         elif problems:
             error = f"incomplete Hermes run (exit 0): {'; '.join(problems)}"[:1000]
+        # The answer is the saved final message, not stdout: -Q still prints
+        # notices there (an auto-repaired tool name, for one).
+        answer = last["content"].strip() if ok and last is not None else None
         return HarnessResult(
             ok=ok,
-            answer=text if ok and text else None,
+            answer=answer,
             usage=usage,
             num_turns=num_turns,
             error=error,

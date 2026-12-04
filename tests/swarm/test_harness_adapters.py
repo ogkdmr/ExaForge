@@ -1108,8 +1108,29 @@ class TestHermes:
             HermesAdapter().check_tools([])  # refused before any agent starts
         assert HermesAdapter().check_tools(["Bash", "WebSearch", "WebFetch"]) == []
         assert HermesAdapter().check_tools(["Bash", "todo"]) == []
-        (warning,) = HermesAdapter().check_tools(["Bash", "Teleport"])
-        assert "Teleport" in warning
+
+    @pytest.mark.parametrize(
+        "name",
+        ["", " ", "Bash,Read", "terminal,file", " terminal", "all", "*", "coding"],
+    )
+    def test_names_it_would_split_or_expand_are_refused(self, name: str) -> None:
+        """Hermes splits --toolsets on commas and strips the parts, takes an
+        empty value for none given (its default tools), and expands `all`,
+        `*` and bundles such as `coding`: only a known name may pass."""
+        for adapter in (HermesAdapter(), HermesAdapter(allow_broader_toolsets=True)):
+            with pytest.raises(ValueError, match="not exact tool names"):
+                adapter.check_tools([name])
+            with pytest.raises(ValueError, match="not exact tool names"):
+                adapter.toolsets(["Bash", name])
+
+    def test_unknown_names_are_refused(self, tmp_path: Path) -> None:
+        """A name Hermes does not know would be dropped with a warning on its
+        stdout, or read as a plugin's toolset: fail closed instead."""
+        with pytest.raises(ValueError, match="not exact tool names"):
+            HermesAdapter().check_tools(["Bash", "Teleport"])
+        task = AgentTask("i", "p", ("Bash", "Teleport"))
+        with pytest.raises(ValueError, match="not exact tool names"):
+            HermesAdapter().build_command(task, EP, tmp_path)
 
     def test_tool_tables_agree(self) -> None:
         for name, toolset in TOOLSETS.items():  # each Claude-style name's tool

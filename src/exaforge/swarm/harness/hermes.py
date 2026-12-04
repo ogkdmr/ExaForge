@@ -388,7 +388,18 @@ class HermesAdapter(HarnessAdapter):
     def toolsets(self, tools: Sequence[str]) -> list[str]:
         """The ``--toolsets`` for *tools*.  ``ValueError`` if Hermes would get
         more than they ask for: its full default set (no tools), or, unless
-        ``allow_broader_toolsets`` is set, tools of a toolset they do not list."""
+        ``allow_broader_toolsets`` is set, tools of a toolset they do not list.
+        Every name must be a Claude-style name it maps or a Hermes toolset:
+        Hermes splits ``--toolsets`` on commas, takes an empty value for none
+        given (its default tools), and expands ``all``, ``*`` and bundles such
+        as ``coding``, so anything else fails closed."""
+        unknown = [t for t in tools if t not in TOOLSETS and t not in KNOWN_TOOLSETS]
+        if unknown:
+            raise ValueError(
+                f"hermes: agent.tools {unknown!r} are not exact tool names it knows; "
+                f"use Claude-style names {sorted(TOOLSETS)} or Hermes toolsets "
+                f"{sorted(KNOWN_TOOLSETS)}"
+            )
         toolsets = hermes_toolsets(tools)
         if not toolsets:
             raise ValueError(
@@ -462,7 +473,7 @@ class HermesAdapter(HarnessAdapter):
             "-m",
             endpoint.model,
             "--toolsets",
-            ",".join(toolsets),
+            ",".join(toolsets),  # never empty: toolsets() checked every name
             "--yolo",
             "--source",
             "tool",
@@ -552,20 +563,13 @@ class HermesAdapter(HarnessAdapter):
         return self.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS
 
     def check_tools(self, tools: Sequence[str]) -> list[str]:
-        toolsets = self.toolsets(tools)  # refuses what Hermes would widen
+        self.toolsets(tools)  # refuses what Hermes would widen
         warnings = []
         extra = extra_tools(tools)
         if extra:
             warnings.append(
                 f"hermes enables more than agent.tools {list(tools)}, as "
                 f"allow_broader_toolsets is set: {_describe(extra)}"
-            )
-        unknown = sorted(set(toolsets) - KNOWN_TOOLSETS)
-        if unknown:
-            warnings.append(
-                f"hermes has no toolsets named {unknown} (Claude-style names "
-                f"{sorted(TOOLSETS)} are mapped to toolsets; known toolsets: "
-                f"{sorted(KNOWN_TOOLSETS)})"
             )
         return warnings
 

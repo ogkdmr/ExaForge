@@ -367,3 +367,38 @@ Worktree `~/wt/exaforge-harness`, branch `more-harnesses` off main `c44a595`. Lo
   - **Tests:** the detached-child test runs entirely inside PID-based cleanup and its finished case must be `ok` (076fb48); the mock requires the background flag for Hermes and Claude Code (a1c28f5); the fake Hermes `state.db` has `cache_write_tokens`, without which Hermes usage had silently vanished from every fake run (6fe8103).
   - **Healthcheck:** the executable is reported by absolute path, as a relative PATH entry had broken Codex's sandbox probe (d982cd3).
   - Tests: 691 pass, 44 opt-in skipped; with `EXAFORGE_SWARM_REAL_HARNESS=1` the real-harness suite passes 44/44 (all five CLIs, `strace` included). Node job 9159674 (the five harnesses against Ergo, at 8fe9778) ended with exit status 0.
+
+### 2026-12-04 (later): 16 Ergo endpoints launched by Aegis, five-harness swarm over all of them (job 9159761; #18, #19)
+- **Setup:**
+  - `configs/aegis_configs/ergo_16.yaml`, which needed a fix first (c1c5f19). Loaded by Aegis's own parser, the configs had `stage_dirs: [/tmp]`, the default, and 626 GB does not fit one 504G tmpfs, so they now stage over `[/tmp, /dev/shm]` as Aegis's `configs/ergo.yaml` does.
+  - Aegis e8704d5 (env `aegis-ergo`), and ExaForge at this branch: `more-harnesses` abe9d36 plus the config fix.
+  - The job is Ergo-Aurora-Deploy's `scripts/pbs_aegis_validate.sh` (its PR #19): parallel probes, then `SWARM=1`. 16 nodes on `debug-scaling`, 29m45s walltime.
+- **Staging:**
+  - 626.1 GB went to all 16 nodes in 883.9 s: `/tmp` 442.8 s (0.66 GiB/s) and `/dev/shm` 439.9 s (0.67 GiB/s), one after the other.
+  - On 1 node it was 415.7 s and 415.9 s (job 9159562), so 16× the nodes cost 6% more.
+  - 575.0 GB of MemAvailable was left per node (`ram_headroom_gb` 200).
+- **Startup:** all 16 instances were healthy about 150 s after staging (`aegis launch` exited 0 after 1040 s).
+- **Probes, all 16 endpoints at once:** Ergo's `probe_api.py` (12 checks: chat, `/v1/responses`, `/v1/messages`) and `vllm_probe.py smoke --expect-reasoning` gave 0 failures (192/192 probe_api checks).
+- **Swarm:**
+  - 64 toy tasks per harness (the toy words ×8 under fresh ids), `-k 32` from the head node, every endpoint a `BASE_URL`. Each endpoint got 2–6 tasks per harness.
+  - Median task time: openclaude 20 s, claude_code 18 s, codex 34 s; Codex's p90 was 343 s, from its timeouts.
+
+  | Harness | OK | Quarantined | Why |
+  |---|---|---|---|
+  | openclaude | 63/64 | 1 invalid | One-turn answer: a tool call's arguments came back as text (`{"command":...}}`); Ergo-Aurora-Deploy#20 |
+  | claude_code | 60/64 | 4 invalid | Four one-turn answers without the Bash tool; the word was reversed wrongly in the model's head |
+  | codex | 57/64 | 2 invalid, 2 no answer, 2 timeouts, 1 failed | The first wave of 32 simultaneous starts all failed: 17 aborted in about 2 s with a Rust panic, 15 printed nothing for 300 s. Retries mostly passed (#29). The 2 "no answer" tasks ran the command, then ended without a final message (Ergo-Aurora-Deploy#20) |
+  | pi | 64/64 | 0 | |
+  | hermes | 64/64 | 0 | |
+
+- **Servers:** no errors in any vLLM log, and every request returned 200: 388 chat completions, 160 `/v1/responses` and 122 `/v1/messages?beta=true`.
+- **Meaning:**
+  - #18's acceptance is met: Ergo is broadcast-staged and served from tmpfs on 1 and 16 nodes, with staging time, headroom and startup recorded here.
+  - #19's acceptance is met: 16 endpoints launched by Aegis, the probe passing on all of them, and OpenClaude tasks completing end to end.
+  - The job's exit status 1 came from the script counting wrong answers as failures.
+- **New issues:** #29 (Codex concurrent start-up) and Ergo-Aurora-Deploy#20 (a leaked tool call and missing final answers).
+- **Next:**
+  - Concurrent staging (Aegis branch `concurrent-staging`, `stage_streams`) to cut the 884 s;
+  - #29;
+  - Ergo-Aurora-Deploy#20;
+  - a larger swarm with real tasks.

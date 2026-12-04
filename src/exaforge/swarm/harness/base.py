@@ -236,7 +236,8 @@ class HarnessAdapter(ABC):
 
     def check_tools(self, tools: Sequence[str]) -> list[str]:
         """Return warnings about a tool allowlist this harness cannot
-        honour exactly (default: none)."""
+        honour exactly (default: none); raise ``ValueError`` for one it must
+        not run with."""
         return []
 
     def output_tokens_per_call(self) -> int | None:

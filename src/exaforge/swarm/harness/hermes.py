@@ -43,7 +43,11 @@ What the mock showed, and why the settings are what they are:
   users on the node can read it with ``ps``.
 * ``--yolo`` runs every command without approval (no person is there).
   Tools are chosen as toolsets (:data:`TOOLSETS` maps Claude-style names),
-  and the system prompt (``agent.environment_hint``) tells the model what
+  and Hermes 0.19 has no finer switch: ``Read`` alone would bring the whole
+  ``file`` toolset, ``write_file`` and ``patch`` too.  So a toolset is only
+  given when ``agent.tools`` lists every tool in it (or names the toolset),
+  and anything wider is refused unless ``allow_broader_toolsets`` is set.
+  The system prompt (``agent.environment_hint``) tells the model what
   the task's Claude-style names are called here ("Bash is your `terminal`
   tool"): an Ergo model once spent its last turn deliberating that.  An
   empty ``--toolsets`` would mean Hermes's full default set (17 tools), so
@@ -114,8 +118,16 @@ TOOLSETS = {
     "Grep": "file",
     "Glob": "file",
     "LS": "file",
-    "WebSearch": "web",
+    "WebSearch": "search",
     "WebFetch": "web",
+}
+#: What each of those toolsets enables in Hermes 0.19.0.  Hermes grants
+#: tools by toolset only, so one is given only if the task asks for all of it.
+TOOLSET_TOOLS = {
+    "terminal": ("terminal", "process"),
+    "file": ("read_file", "write_file", "patch", "search_files"),
+    "search": ("web_search",),
+    "web": ("web_search", "web_extract"),
 }
 #: Hermes 0.19.0 toolsets an agent may name directly.
 KNOWN_TOOLSETS = frozenset(
@@ -203,6 +215,38 @@ def hermes_toolsets(tools: Sequence[str]) -> list[str]:
     return list(dict.fromkeys(TOOLSETS.get(t, t) for t in tools))
 
 
+def extra_tools(tools: Sequence[str]) -> dict[str, list[str]]:
+    """The tools the toolsets for *tools* would enable beyond *tools*, per
+    toolset (``{"file": ["write_file", "patch", "search_files"]}`` for
+    ``Read``).  A toolset named in *tools* itself is asked for whole."""
+    asked: set[str] = set()
+    for tool in tools:
+        if tool in TOOLSET_TOOLS:  # a Hermes toolset, by its own name
+            asked.update(TOOLSET_TOOLS[tool])
+        elif tool == "Bash":  # and `process`, for the background commands
+            asked.update(TOOLSET_TOOLS["terminal"])
+        elif tool in HERMES_TOOL_NAMES:
+            asked.add(HERMES_TOOL_NAMES[tool])
+    extra = {}
+    for toolset in hermes_toolsets(tools):
+        more = [t for t in TOOLSET_TOOLS.get(toolset, ()) if t not in asked]
+        if more:
+            extra[toolset] = more
+    return extra
+
+
+def _describe(extra: dict[str, list[str]]) -> str:
+    """:func:`extra_tools` as text, with each tool's Claude-style name."""
+    claude: dict[str, str] = {}
+    for name, tool in HERMES_TOOL_NAMES.items():
+        claude.setdefault(tool, name)
+    return "; ".join(
+        f"`{toolset}` also has "
+        + ", ".join(f"{t} ({claude[t]})" if t in claude else t for t in more)
+        for toolset, more in extra.items()
+    )
+
+
 def write_private(path: Path, text: str) -> None:
     """Write *text* to *path*, readable by the owner only (mode 0600,
     whatever the umask, also when the file already exists)."""
@@ -261,9 +305,15 @@ class HermesAdapter(HarnessAdapter):
         max_output_tokens: int | None = None,
         context_length: int | None = None,
         max_turns: int | None = None,
+        allow_broader_toolsets: bool = False,
         api_key: str = DUMMY_API_KEY,
         extra_args: Sequence[str] = (),
     ) -> None:
+        if not isinstance(allow_broader_toolsets, bool):
+            raise ValueError(
+                f"allow_broader_toolsets must be true or false, got "
+                f"{allow_broader_toolsets!r}"
+            )
         for option, value in (
             ("max_output_tokens", max_output_tokens),
             ("context_length", context_length),
@@ -277,6 +327,7 @@ class HermesAdapter(HarnessAdapter):
         self.max_output_tokens = max_output_tokens
         self.context_length = context_length
         self.max_turns = max_turns
+        self.allow_broader_toolsets = allow_broader_toolsets
         #: Hermes's version, from :meth:`healthcheck` (``None`` until then).
         self.version: str | None = None
 
@@ -331,15 +382,30 @@ class HermesAdapter(HarnessAdapter):
             config["agent"] = {"environment_hint": hint}
         return config
 
-    def build_command(
-        self, task: AgentTask, endpoint: EndpointRef, workdir: Path
-    ) -> HarnessCommand:
-        toolsets = hermes_toolsets(task.tools)
+    def toolsets(self, tools: Sequence[str]) -> list[str]:
+        """The ``--toolsets`` for *tools*.  ``ValueError`` if Hermes would get
+        more than they ask for: its full default set (no tools), or, unless
+        ``allow_broader_toolsets`` is set, tools of a toolset they do not list."""
+        toolsets = hermes_toolsets(tools)
         if not toolsets:
             raise ValueError(
                 "hermes cannot run without tools: an empty --toolsets gives it "
                 "its full default toolset; list at least one tool in agent.tools"
             )
+        extra = extra_tools(tools)
+        if extra and not self.allow_broader_toolsets:
+            raise ValueError(
+                f"hermes cannot grant agent.tools {list(tools)} exactly: it enables "
+                f"tools only as whole toolsets, and {_describe(extra)}. List those "
+                "tools too, or set harness_options.hermes.allow_broader_toolsets: "
+                "true to allow them"
+            )
+        return toolsets
+
+    def build_command(
+        self, task: AgentTask, endpoint: EndpointRef, workdir: Path
+    ) -> HarnessCommand:
+        toolsets = self.toolsets(task.tools)
         query = (
             f"--query={task.prompt}"  # `=`: a prompt starting with "-" stays a value
         )
@@ -484,20 +550,22 @@ class HermesAdapter(HarnessAdapter):
         return self.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS
 
     def check_tools(self, tools: Sequence[str]) -> list[str]:
-        toolsets = hermes_toolsets(tools)
-        if not toolsets:
-            return [
-                "hermes cannot run without tools (an empty --toolsets means its "
-                "full default toolset): every agent will fail; list a tool"
-            ]
+        toolsets = self.toolsets(tools)  # refuses what Hermes would widen
+        warnings = []
+        extra = extra_tools(tools)
+        if extra:
+            warnings.append(
+                f"hermes enables more than agent.tools {list(tools)}, as "
+                f"allow_broader_toolsets is set: {_describe(extra)}"
+            )
         unknown = sorted(set(toolsets) - KNOWN_TOOLSETS)
-        if not unknown:
-            return []
-        return [
-            f"hermes has no toolsets named {unknown} (Claude-style names "
-            f"{sorted(TOOLSETS)} are mapped to toolsets; known toolsets: "
-            f"{sorted(KNOWN_TOOLSETS)})"
-        ]
+        if unknown:
+            warnings.append(
+                f"hermes has no toolsets named {unknown} (Claude-style names "
+                f"{sorted(TOOLSETS)} are mapped to toolsets; known toolsets: "
+                f"{sorted(KNOWN_TOOLSETS)})"
+            )
+        return warnings
 
 
 def _session_row(db: Path, session_id: str | None) -> dict[str, Any] | None:

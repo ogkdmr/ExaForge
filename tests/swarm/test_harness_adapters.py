@@ -32,9 +32,14 @@ from exaforge.swarm.harness.base import (
     check_env_passthrough,
     harness_env,
 )
+from exaforge.swarm.harness.hermes import HERMES_TOOL_NAMES, TOOLSET_TOOLS, TOOLSETS
 
 EP = EndpointRef("http://x1000c0s0b0n0.hsn.cm.aurora.alcf.anl.gov:8000", "ergo")
 TASK = AgentTask("item-1", "Do the thing.\nWith {braces} intact.", ("Bash", "Read"))
+#: For Hermes, which grants Read only with the rest of its `file` toolset.
+HERMES_TASK = AgentTask(
+    TASK.task_id, TASK.prompt, ("Bash", "Read", "Write", "Edit", "Grep")
+)
 
 
 @pytest.fixture(autouse=True)
@@ -796,17 +801,17 @@ class TestPiParsing:
 
 class TestHermes:
     def test_command(self, tmp_path: Path) -> None:
-        cmd = HermesAdapter().build_command(TASK, EP, tmp_path)
+        cmd = HermesAdapter().build_command(HERMES_TASK, EP, tmp_path)
         argv = cmd.argv
-        assert argv[:4] == ["hermes", "chat", "-Q", f"--query={TASK.prompt}"]
+        assert argv[:4] == ["hermes", "chat", "-Q", f"--query={HERMES_TASK.prompt}"]
         assert argv[argv.index("--provider") + 1] == "exaforge"
         assert argv[argv.index("-m") + 1] == "ergo"
-        assert argv[argv.index("--toolsets") + 1] == "terminal,file"  # Bash, Read
+        assert argv[argv.index("--toolsets") + 1] == "terminal,file"
         assert argv[argv.index("--source") + 1] == "tool"
         assert "--yolo" in argv and "--ignore-rules" in argv
         assert "--max-turns" not in argv
         assert cmd.stdin_path is None  # the prompt is an argument (no --query-file)
-        assert (tmp_path / "prompt.txt").read_text() == TASK.prompt
+        assert (tmp_path / "prompt.txt").read_text() == HERMES_TASK.prompt
 
     def test_prompt_is_never_an_option(self, tmp_path: Path) -> None:
         cmd = HermesAdapter().build_command(
@@ -815,7 +820,7 @@ class TestHermes:
         assert "--query=--yolo is not an option here" in cmd.argv
 
     def test_config_yaml(self, tmp_path: Path) -> None:
-        HermesAdapter().build_command(TASK, EP, tmp_path)
+        HermesAdapter().build_command(HERMES_TASK, EP, tmp_path)
         home = tmp_path / "hermes_home"
         config = yaml.safe_load((home / "config.yaml").read_text())
         assert config["model"] == {
@@ -852,7 +857,7 @@ class TestHermes:
     def test_model_is_told_its_tool_names(self, tmp_path: Path) -> None:
         """Bundles name tools as other harnesses do ("Use your Bash tool");
         Hermes's system prompt says what those are called here."""
-        HermesAdapter().build_command(TASK, EP, tmp_path / "a")  # Bash, Read
+        HermesAdapter().build_command(HERMES_TASK, EP, tmp_path / "a")
         config = yaml.safe_load((tmp_path / "a/hermes_home/config.yaml").read_text())
         hint = config["agent"]["environment_hint"]
         assert "Bash is your `terminal` tool" in hint
@@ -864,13 +869,13 @@ class TestHermes:
 
     def test_context_and_output_limits(self, tmp_path: Path) -> None:
         ep = EndpointRef(EP.url, "ergo", max_model_len=65536)
-        HermesAdapter().build_command(TASK, ep, tmp_path / "a")
+        HermesAdapter().build_command(HERMES_TASK, ep, tmp_path / "a")
         config = yaml.safe_load((tmp_path / "a/hermes_home/config.yaml").read_text())
         assert config["model"]["context_length"] == 65536  # from preflight
         adapter = get_harness(
             "hermes", context_length=32768, max_output_tokens=4096, max_turns=12
         )
-        argv = adapter.build_command(TASK, ep, tmp_path / "b").argv
+        argv = adapter.build_command(HERMES_TASK, ep, tmp_path / "b").argv
         config = yaml.safe_load((tmp_path / "b/hermes_home/config.yaml").read_text())
         assert config["model"]["context_length"] == 32768  # the option wins
         assert config["model"]["max_tokens"] == 4096
@@ -882,7 +887,7 @@ class TestHermes:
                 HermesAdapter(**{option: 0})
 
     def test_env(self, tmp_path: Path) -> None:
-        env = HermesAdapter().build_command(TASK, EP, tmp_path).env
+        env = HermesAdapter().build_command(HERMES_TASK, EP, tmp_path).env
         assert env["HERMES_HOME"] == str(tmp_path / "hermes_home")
         assert env["EXAFORGE_SWARM_API_KEY"] == "dummy"
         assert env["HOME"] == str(tmp_path / "home")
@@ -923,7 +928,7 @@ class TestHermes:
         /etc/profile did (Lmod on Aurora: PATH, LD_LIBRARY_PATH, exported
         module functions), keeping what the runner and Hermes add at run time
         (the cleanup marker, HERMES_*, PYTHONUNBUFFERED)."""
-        cmd = HermesAdapter().build_command(TASK, EP, tmp_path)
+        cmd = HermesAdapter().build_command(HERMES_TASK, EP, tmp_path)
         runtime = {
             "EXAFORGE_SWARM_AGENT": "run/item-1-12345678/1",
             "HERMES_SESSION_ID": "s1",
@@ -947,7 +952,7 @@ class TestHermes:
         credentials included: owner only, whatever the umask."""
         old_umask = os.umask(0o022)
         try:
-            HermesAdapter().build_command(TASK, EP, tmp_path)
+            HermesAdapter().build_command(HERMES_TASK, EP, tmp_path)
         finally:
             os.umask(old_umask)
         script = tmp_path / "home" / ".bash_profile"
@@ -958,7 +963,7 @@ class TestHermes:
         the script, so the script cannot list it: it must keep the value the
         shell already has, or commands started from Hermes's snapshot would
         lose the marker the runner's sweep looks for."""
-        HermesAdapter().build_command(TASK, EP, tmp_path)
+        HermesAdapter().build_command(HERMES_TASK, EP, tmp_path)
         script = tmp_path / "home" / ".bash_profile"
         marker = "20261204-000000-abcdef/item-1-12345678/1"
         probe = f'. "{script}"; printf %s "$EXAFORGE_SWARM_AGENT"'
@@ -973,10 +978,10 @@ class TestHermes:
 
     def test_update_check_cache(self, tmp_path: Path) -> None:
         adapter = HermesAdapter()
-        adapter.build_command(TASK, EP, tmp_path / "a")
+        adapter.build_command(HERMES_TASK, EP, tmp_path / "a")
         assert not (tmp_path / "a/hermes_home/.update_check").exists()
         adapter.version = "0.19.0"  # as healthcheck() found it
-        adapter.build_command(TASK, EP, tmp_path / "b")
+        adapter.build_command(HERMES_TASK, EP, tmp_path / "b")
         cache = json.loads((tmp_path / "b/hermes_home/.update_check").read_text())
         assert cache["ver"] == "0.19.0" and cache["behind"] is None
         assert cache["rev"] is None and cache["ts"] > 0
@@ -1007,10 +1012,61 @@ class TestHermes:
             HermesAdapter().build_command(
                 AgentTask("i", biggest.prompt + "x", ("Bash",)), EP, tmp_path
             )
-        assert "every agent will fail" in HermesAdapter().check_tools([])[0]
-        assert HermesAdapter().check_tools(["Bash", "WebFetch", "todo"]) == []
+        with pytest.raises(ValueError, match="cannot run without tools"):
+            HermesAdapter().check_tools([])  # refused before any agent starts
+        assert HermesAdapter().check_tools(["Bash", "WebSearch", "WebFetch"]) == []
+        assert HermesAdapter().check_tools(["Bash", "todo"]) == []
         (warning,) = HermesAdapter().check_tools(["Bash", "Teleport"])
         assert "Teleport" in warning
+
+    def test_tool_tables_agree(self) -> None:
+        for name, toolset in TOOLSETS.items():  # each Claude-style name's tool
+            assert HERMES_TOOL_NAMES[name] in TOOLSET_TOOLS[toolset], name
+
+    @pytest.mark.parametrize(
+        "tools, toolsets",
+        [
+            (("Bash",), ["terminal"]),  # `process` serves its background commands
+            (("Read", "Write", "Edit", "Grep"), ["file"]),
+            (("Read", "Glob", "LS", "Edit", "Write"), ["file"]),
+            (("WebSearch",), ["search"]),  # web_search only, no page fetching
+            (("WebSearch", "WebFetch"), ["search", "web"]),
+            (("file", "Read"), ["file"]),  # a toolset named whole
+        ],
+    )
+    def test_toolsets_grant_exactly_the_tools(
+        self, tmp_path: Path, tools: tuple[str, ...], toolsets: list[str]
+    ) -> None:
+        cmd = HermesAdapter().build_command(AgentTask("i", "p", tools), EP, tmp_path)
+        assert cmd.argv[cmd.argv.index("--toolsets") + 1] == ",".join(toolsets)
+        assert HermesAdapter().check_tools(tools) == []
+
+    @pytest.mark.parametrize(
+        "tools, extra",
+        [
+            (("Read",), "`file` also has write_file (Write), patch (Edit)"),
+            (("Bash", "Grep"), "`file` also has read_file (Read), write_file"),
+            (("WebFetch",), "`web` also has web_search (WebSearch)"),
+        ],
+    )
+    def test_never_more_tools_than_asked(
+        self, tmp_path: Path, tools: tuple[str, ...], extra: str
+    ) -> None:
+        """Hermes grants whole toolsets only: Read alone would bring
+        write_file and patch, unsandboxed and unapproved.  That is refused,
+        before any agent starts, unless the task allows it explicitly."""
+        task = AgentTask("i", "p", tools)
+        with pytest.raises(ValueError, match="allow_broader_toolsets") as refused:
+            HermesAdapter().check_tools(tools)
+        assert extra in str(refused.value)
+        with pytest.raises(ValueError, match="exactly"):
+            HermesAdapter().build_command(task, EP, tmp_path / "a")
+        adapter = get_harness("hermes", allow_broader_toolsets=True)
+        (warning,) = adapter.check_tools(tools)
+        assert extra in warning and "allow_broader_toolsets is set" in warning
+        adapter.build_command(task, EP, tmp_path / "b")
+        with pytest.raises(ValueError, match="true or false"):
+            HermesAdapter(allow_broader_toolsets="yes")  # type: ignore[arg-type]
 
 
 def _hermes_db(

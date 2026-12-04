@@ -322,6 +322,43 @@ def test_broken_codex_sandbox_stops_the_run(
     assert not (tmp_path / "out" / "results.jsonl").exists()  # nothing started
 
 
+def test_hermes_allowlist_it_would_widen_stops_the_run(
+    tmp_path: Path, endpoints_txt: Path, fake_harness: str
+) -> None:
+    """Hermes grants Read only with all of its `file` toolset (write_file,
+    patch): such a task must not start, and says how to allow it."""
+    bundle = tmp_path / "toy"
+    shutil.copytree(TOY, bundle)
+    manifest = yaml.safe_load((bundle / "task.yaml").read_text())
+    manifest["agent"]["tools"] = ["Read"]
+    (bundle / "task.yaml").write_text(yaml.safe_dump(manifest))
+    args = [
+        "swarm",
+        "run",
+        "--bundle",
+        str(bundle),
+        "--items",
+        str(TOY / "items.jsonl"),
+        "--out",
+        str(tmp_path / "out"),
+        "--endpoints",
+        str(endpoints_txt),
+        "--harness",
+        "hermes",
+        "--harness-bin",
+        fake_harness,
+        "--model",
+        "m",
+        "--no-preflight",
+    ]
+    result = cli.invoke(app, args)
+    assert result.exit_code == 2
+    output = " ".join(result.output.split())  # undo the console's line wrapping
+    assert "write_file (Write), patch (Edit)" in output
+    assert "harness_options.hermes.allow_broader_toolsets" in output
+    assert not (tmp_path / "out" / "results.jsonl").exists()  # nothing started
+
+
 def test_unknown_model_without_preflight(
     tmp_path: Path, endpoints_txt: Path, fake_harness: str
 ) -> None:

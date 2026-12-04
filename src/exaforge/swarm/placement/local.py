@@ -65,7 +65,11 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
     if not report.ok:
         raise SwarmSetupError(report.message)
     logger.info("harness: %s", report.message)
-    for warning in harness.check_tools(task.manifest.agent.tools):
+    try:
+        tool_warnings = harness.check_tools(task.manifest.agent.tools)
+    except ValueError as exc:
+        raise SwarmSetupError(str(exc)) from None
+    for warning in tool_warnings:
         logger.warning(warning)
 
     if not Path(job.items).is_file():

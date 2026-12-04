@@ -40,6 +40,7 @@ from typer.testing import CliRunner
 
 from exaforge.cli import app
 from exaforge.swarm.harness.codex import CodexAdapter
+from exaforge.swarm.harness.hermes import TOOLSET_TOOLS
 from tests.swarm.helpers import (
     check_swept_child,
     marked_processes,
@@ -405,6 +406,32 @@ def test_hermes_is_told_its_tool_names(tmp_path: Path, hostile_env: DenyProxy) -
     system = calls[0]["body"]["messages"][0]
     assert system["role"] == "system"
     assert "Bash is your `terminal` tool" in str(system["content"])
+
+
+def test_hermes_toolsets_are_what_the_adapter_grants(tmp_path: Path) -> None:
+    """Hermes enables tools only as whole toolsets, so the adapter gives one
+    only when agent.tools lists every tool in it.  Its table of what each
+    toolset holds must be the installed Hermes's own."""
+    binary = find_binary("hermes")
+    if binary is None:
+        pytest.skip("hermes is not installed")
+    python = Path(binary).resolve().parent / "python"  # Hermes's venv
+    code = (
+        "import json, sys, toolsets; "
+        "print(json.dumps({t: toolsets.resolve_toolset(t) for t in sys.argv[1:]}))"
+    )
+    proc = subprocess.run(
+        [str(python), "-I", "-c", code, *TOOLSET_TOOLS],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=tmp_path,
+        check=True,
+    )
+    last = [line for line in proc.stdout.split("\n") if line.strip()][-1]
+    assert {k: sorted(v) for k, v in json.loads(last).items()} == {
+        k: sorted(v) for k, v in TOOLSET_TOOLS.items()
+    }
 
 
 SENTINEL = "EXAFORGE-INSTRUCTION-FILE-SENTINEL"

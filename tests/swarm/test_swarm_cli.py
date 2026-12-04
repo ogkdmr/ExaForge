@@ -577,3 +577,41 @@ def test_claude_code_max_tokens_beyond_the_context_stops_the_run(
     workdir = Path(record["attempt_log"][0]["workdir"])
     env = json.loads((workdir / "fake_invocation.json").read_text())["env"]
     assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "4096"
+
+
+def test_harness_found_through_a_relative_path_entry(
+    tmp_path: Path,
+    endpoints_txt: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review follow-up: the preflight found a bare name through a relative
+    PATH entry, but attempts searched PATH again from inside their workdir."""
+    import os
+    import shutil
+
+    launch = tmp_path / "launch"
+    (launch / "bin").mkdir(parents=True)
+    shutil.copy(fake_harness, launch / "bin" / "fake-oc")
+    monkeypatch.chdir(launch)
+    monkeypatch.setenv("PATH", f"bin{os.pathsep}{os.environ['PATH']}")
+    result = swarm_run(
+        tmp_path,
+        "--endpoints",
+        str(endpoints_txt),
+        "--harness",
+        "openclaude",
+        "--harness-bin",
+        "fake-oc",
+        "--model",
+        "m",
+        "--no-preflight",
+        "--limit",
+        "1",
+        "--max-retries",
+        "0",
+        "--keep-workdirs",
+    )
+    assert result.exit_code == 0, result.output
+    (record,) = read_jsonl(tmp_path / "out" / "results.jsonl")
+    assert record["status"] == "ok"  # it used to fail: "could not start 'fake-oc'"

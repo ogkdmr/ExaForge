@@ -64,6 +64,11 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
     report = harness.healthcheck()
     if not report.ok:
         raise SwarmSetupError(report.message)
+    # Run exactly the executable the check found, by absolute path: agents
+    # start inside their workdirs, where a relative PATH entry resolves
+    # differently or not at all.
+    if report.binary:
+        harness.binary = os.path.abspath(report.binary)
     logger.info("harness: %s", report.message)
     for warning in harness.check_tools(task.manifest.agent.tools):
         logger.warning(warning)

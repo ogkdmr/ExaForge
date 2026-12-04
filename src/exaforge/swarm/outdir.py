@@ -29,8 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from exaforge.lustre import atomic_write
-from exaforge.swarm.private import FILE_MODE
+from exaforge.swarm.private import FILE_MODE, write_private_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -207,7 +206,9 @@ def record_manifest(out_dir: Path, identity: dict[str, Any], *, forced: bool) ->
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "forced": forced,
     }
-    atomic_write(Path(out_dir) / MANIFEST_FILE, json.dumps(record, indent=2) + "\n")
+    write_private_atomic(
+        Path(out_dir) / MANIFEST_FILE, json.dumps(record, indent=2) + "\n"
+    )
 
 
 def claim_output_dir(

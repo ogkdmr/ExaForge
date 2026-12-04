@@ -233,3 +233,26 @@ def test_bundle_hash_refuses_an_exclusion_that_covers_the_bundle(
     for covering in (b, tmp_path):
         with pytest.raises(ValueError, match="contains the bundle"):
             bundle_sha256(b, exclude=[covering])
+
+
+def test_manifest_and_summary_stay_readable_under_umask_0777(
+    job, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review follow-up: atomic_write's temp file took the umask, so under
+    0777 the manifest landed as 0000 and the next resume could not read it."""
+    import os
+    import stat
+    import sys
+
+    # Python's own bytecode cache would land as a 0000 directory in the bundle.
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    old = os.umask(0o777)
+    try:
+        first = job()
+        again = job()  # a resume: reads run_manifest.json
+    finally:
+        os.umask(old)
+    assert first.exit_code == 0, first.output
+    assert again.exit_code == 0, again.output
+    for name in ("run_manifest.json", "summary.json"):
+        assert stat.S_IMODE((job.out / name).stat().st_mode) == 0o600, name

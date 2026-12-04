@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import tempfile
 from pathlib import Path
 from typing import IO, Any
 
@@ -65,3 +66,24 @@ def write_private(path: Path, data: str | bytes) -> None:
     """Write *data* to *path* as a ``0600`` file."""
     with private_open(path, "wb" if isinstance(data, bytes) else "w") as fh:
         fh.write(data)
+
+
+def write_private_atomic(path: Path, data: str) -> None:
+    """Replace *path* atomically (a temp file in the same directory, then a
+    rename) with a ``0600`` file.  ``mkstemp`` alone is not enough: its
+    ``0600`` is still filtered by the umask, giving ``0000`` under ``0777``."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), FILE_MODE)
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise

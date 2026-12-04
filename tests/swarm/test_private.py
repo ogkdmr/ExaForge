@@ -48,3 +48,17 @@ def test_directory_of_another_user_is_refused(
     with pytest.raises(PermissionError, match="belongs to another user"):
         private_dir(tmp_path / "theirs")
     private_dir(tmp_path / "theirs" / "new")  # creating inside it is fine
+
+
+def test_atomic_private_write_ignores_the_umask(tmp_path: Path) -> None:
+    from exaforge.swarm.private import write_private_atomic
+
+    target = tmp_path / "summary.json"
+    target.write_text("old")
+    old = os.umask(0o777)
+    try:
+        write_private_atomic(target, "new")
+    finally:
+        os.umask(old)
+    assert mode(target) == 0o600 and target.read_text() == "new"
+    assert [p.name for p in tmp_path.iterdir()] == ["summary.json"]  # no temp left

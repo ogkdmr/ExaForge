@@ -46,7 +46,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any
 
-from exaforge.lustre import atomic_write
 from exaforge.swarm.harness.base import (
     MARKER_ENV,
     AgentTask,
@@ -56,7 +55,12 @@ from exaforge.swarm.harness.base import (
     check_env_passthrough,
 )
 from exaforge.swarm.outdir import OutputDirLock, claim_output_dir
-from exaforge.swarm.private import private_dir, private_open, write_private
+from exaforge.swarm.private import (
+    private_dir,
+    private_open,
+    write_private,
+    write_private_atomic,
+)
 from exaforge.swarm.scheduler import AdmissionError, Lease, Scheduler
 from exaforge.swarm.task import SwarmTask, Validation
 
@@ -362,7 +366,7 @@ class AgentRunner:
             finally:
                 self._results = self._quarantine = None
                 summary = self._summary(started, started_at, interrupted)
-                atomic_write(
+                write_private_atomic(
                     self.out_dir / SUMMARY_FILE, json.dumps(summary, indent=2) + "\n"
                 )
                 if not self.config.keep_workdirs:

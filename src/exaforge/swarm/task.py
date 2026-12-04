@@ -52,7 +52,7 @@ from urllib.parse import unquote
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from exaforge.swarm.harness.base import check_env_passthrough
+from exaforge.swarm.harness.base import check_env_passthrough, check_tool_names
 from exaforge.tasks.loader import load_class
 
 logger = logging.getLogger(__name__)
@@ -97,6 +97,11 @@ class AgentSpec(_Strict):
     #: Variables copied from the runner's environment into every agent's
     #: (the harness environment is otherwise allowlisted).
     env_passthrough: list[str] = Field(default_factory=list)
+
+    @field_validator("tools")
+    @classmethod
+    def _check_tools(cls, names: list[str]) -> list[str]:
+        return check_tool_names(names)
 
     @field_validator("env_passthrough")
     @classmethod

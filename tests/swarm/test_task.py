@@ -71,6 +71,15 @@ class TestManifest:
             with pytest.raises(ValidationError, match="set by the harness adapter"):
                 TaskManifest.from_bundle(bundle(tmp_path, {**BASE, "agent": agent}))
 
+    def test_tools_must_be_exact_names(self, tmp_path: Path) -> None:
+        agent = {"tools": ["Bash", "WebFetch", "mcp__docs__search", "read_file"]}
+        m = TaskManifest.from_bundle(bundle(tmp_path, {**BASE, "agent": agent}))
+        assert m.agent.tools == ["Bash", "WebFetch", "mcp__docs__search", "read_file"]
+        for bad in ("", "default", "Bash,Read", "+read", "*", "Bash(git:*)"):
+            agent = {"tools": ["Bash", bad]}
+            with pytest.raises(ValidationError, match="not exact tool names"):
+                TaskManifest.from_bundle(bundle(tmp_path, {**BASE, "agent": agent}))
+
     def test_missing_manifest(self, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError):
             load_bundle(tmp_path)

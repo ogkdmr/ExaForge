@@ -1469,6 +1469,34 @@ def test_executable_paths_are_made_absolute(
     assert cmd.argv[0] == str(tmp_path / "bin" / "claude")
 
 
+#: Allowlist entries a harness could read as more than one exact tool.
+NOT_ONE_TOOL = [
+    "",
+    " ",
+    "Bash,Read",  # a list
+    "Bash Read",  # Claude Code also splits --allowedTools on spaces
+    "default",  # Claude Code's and OpenClaude's whole default set
+    "Default",
+    "all",  # Hermes: every tool
+    "*",
+    "Bash*",
+    "+read",  # Pi: a change to its defaults
+    "-bash",
+    "--dangerously-skip-permissions",  # an option to the CLI
+    "Bash(git:*)",  # a permission rule
+    "Bash\n",
+]
+
+
+@pytest.mark.parametrize("adapter", ALL_ADAPTERS)
+@pytest.mark.parametrize("name", NOT_ONE_TOOL)
+def test_allowlists_fail_closed(adapter: type, name: str, tmp_path: Path) -> None:
+    """Every adapter refuses an allowlist entry that is not one exact tool
+    name, whatever it maps tools to (Codex applies no allowlist at all)."""
+    with pytest.raises(ValueError, match="not exact tool names"):
+        adapter().build_command(AgentTask("i", "p", ("Bash", name)), EP, tmp_path)
+
+
 @pytest.mark.parametrize("adapter", ALL_ADAPTERS)
 def test_generated_files_are_owner_only(adapter: type, tmp_path: Path) -> None:
     """What an adapter writes for an agent (its config with the endpoint and

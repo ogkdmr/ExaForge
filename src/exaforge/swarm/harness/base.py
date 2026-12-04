@@ -75,6 +75,13 @@ MARKER_ENV = "EXAFORGE_SWARM_AGENT"
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+#: One exact tool name, as an allowlist entry: letters, digits and ``_``
+#: (``Bash``, ``WebFetch``, ``read_file``, ``mcp__server__tool``).
+_TOOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+#: Words harnesses read as a whole set of tools: ``--tools default``
+#: (Claude Code, OpenClaude) and Hermes's ``all``.
+TOOL_ALIASES = frozenset({"all", "default"})
+
 #: Placeholder API key; Aegis-launched vLLM endpoints do not check keys.
 DUMMY_API_KEY = "dummy"
 
@@ -103,6 +110,9 @@ class AgentTask:
     tools: tuple[str, ...] = ()
     json_schema: dict[str, Any] | None = None
     env_passthrough: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        check_tool_names(self.tools)  # no adapter ever sees anything else
 
 
 @dataclass(frozen=True)
@@ -366,6 +376,33 @@ def harness_env(
         if name in source:
             env[name] = source[name]
     return env
+
+
+def check_tool_names(tools: Sequence[str]) -> list[str]:
+    """Validate an allowlist (``agent.tools``); return it as a list.
+
+    Allowlists fail closed: every entry must name exactly one tool, so
+    ``ValueError`` for anything a harness could read as more.  That covers
+    an empty or blank entry, a ``,`` or space (both separate list items),
+    ``+name``/``-name`` (Pi's changes to its default tools; a leading ``-``
+    is also an option to the CLI), ``*`` patterns, permission rules such as
+    ``Bash(git:*)``, and :data:`TOOL_ALIASES`.  Each adapter then accepts
+    only the names it can grant exactly.
+    """
+    bad = [
+        t
+        for t in tools
+        if not isinstance(t, str)
+        or not _TOOL_NAME.fullmatch(t)
+        or t.lower() in TOOL_ALIASES
+    ]
+    if bad:
+        raise ValueError(
+            f"agent.tools {bad!r} are not exact tool names: each entry names one "
+            "tool (letters, digits and _), never a list, pattern, modifier, "
+            f"permission rule or {sorted(TOOL_ALIASES)}"
+        )
+    return list(tools)
 
 
 def check_env_passthrough(names: Sequence[str]) -> list[str]:

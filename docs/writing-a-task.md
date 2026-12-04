@@ -141,7 +141,7 @@ Every record ends as **exactly one line** in one of two files in `--out`:
 
 ### Tools and harness options
 
-`agent.tools` uses the harness's own tool names (`Bash`, `Read`, `Edit`, `WebFetch`, ...). The Claude-style names (`Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `LS`, `WebSearch`, `WebFetch`) also work for Pi and Hermes, which call them differently: the adapters map them. Agents usually reach external APIs with `curl`/`python` through `Bash`.
+`agent.tools` uses the harness's own tool names (`Bash`, `Read`, `Edit`, `WebFetch`, ...). Allowlists fail closed: each entry must be one exact tool name (letters, digits and `_`), and the bundle does not load otherwise. That rules out empty entries, lists (`Bash,Read`, `Bash Read`), `*` patterns, Pi's `+name`/`-name` modifiers, a leading `-` (an option to the CLI), permission rules such as `Bash(git:*)`, and `default` and `all`, which Claude Code, OpenClaude and Hermes read as a whole set of tools. The Claude-style names (`Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `LS`, `WebSearch`, `WebFetch`) also work for Pi and Hermes, which call them differently: the adapters map them. Agents usually reach external APIs with `curl`/`python` through `Bash`.
 
 | Harness | Tools | `harness_options` |
 |---|---|---|

@@ -19,6 +19,7 @@ from exaforge.swarm.harness import (
     HarnessAdapter,
     HermesAdapter,
     OpenClaudeAdapter,
+    PiAdapter,
 )
 from exaforge.swarm.runner import (
     MARKER_ENV,
@@ -833,23 +834,26 @@ async def test_scratch_and_output_are_private(
     [("FAKE_EARLY_USAGE=10000", "budget_exceeded"), ("FAKE_EARLY_FAILURE=1", "failed")],
     ids=["usage", "failure"],
 )
-async def test_codex_events_before_a_long_output_still_count(
+@pytest.mark.parametrize("adapter", [CodexAdapter, PiAdapter])
+async def test_events_before_a_long_output_still_count(
     tmp_path: Path,
     echo_bundle: Path,
     fake_harness: str,
     monkeypatch: pytest.MonkeyPatch,
     early: str,
     status: str,
+    adapter: type[HarnessAdapter],
 ) -> None:
     """Review follow-up: the runner keeps only the tail of stdout, and the
-    Codex usage and failure events before it were dropped with the rest."""
+    usage and failure events before it were dropped with the rest (Codex's
+    turn.completed and turn.failed, Pi's message_end and auto_retry_end)."""
     import exaforge.swarm.runner as runner_mod
 
     monkeypatch.setattr(runner_mod, "_READ_LIMIT", 64 << 10)
     runner = make_runner(
         tmp_path,
         echo_bundle,
-        CodexAdapter(fake_harness),
+        adapter(fake_harness),
         max_tokens=5000,
         max_retries=0,
     )

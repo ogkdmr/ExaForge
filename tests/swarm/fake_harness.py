@@ -23,8 +23,8 @@ child and a setsid child behind, then answer), ``big_usage`` and, for
 Hermes, ``reasoning_only`` (a reasoning box on stdout, no final answer).
 ``hang`` and ``orphan`` write their children's PIDs to ``fake_pids.txt``
 in the working directory.  With ``FAKE_NOISE=<bytes>`` it first writes
-that much junk to stdout; in ``exec`` mode ``FAKE_EARLY_USAGE=<n>`` and
-``FAKE_EARLY_FAILURE=1`` print a usage or failure event before that junk.
+that much junk to stdout; Codex- and Pi-style, ``FAKE_EARLY_USAGE=<n>``
+and ``FAKE_EARLY_FAILURE=1`` print a usage or failure event before it.
 
 The answer: for a prompt with ``Item: X`` and ``Word: Y`` lines (the toy
 example) the correct toy JSON; for ``ECHO=<w>`` the JSON ``{"echo": "<w>"}``.
@@ -261,22 +261,22 @@ def main():
     if problem:
         sys.stderr.write(f"fake harness: {problem}\n")
         sys.exit(6)
-    if style == "codex":  # Codex events before the noise
-        early = re.search(r"FAKE_EARLY_USAGE=(\d+)", prompt)
-        if early:
-            n = int(early.group(1))
-            usage_event = {
-                "input_tokens": n,
-                "cached_input_tokens": 0,
-                "output_tokens": n,
-            }
-            print(json.dumps({"type": "turn.completed", "usage": usage_event}))
-        if "FAKE_EARLY_FAILURE=1" in prompt:
-            print(
-                json.dumps(
-                    {"type": "turn.failed", "error": {"message": "early failure"}}
-                )
-            )
+    early = re.search(r"FAKE_EARLY_USAGE=(\d+)", prompt)
+    if early and style in ("codex", "pi"):  # accounting events before the noise
+        n = int(early.group(1))
+        if style == "codex":
+            u = {"input_tokens": n, "cached_input_tokens": 0, "output_tokens": n}
+            print(json.dumps({"type": "turn.completed", "usage": u}))
+        else:
+            u = {"input": n, "output": n, "cacheRead": 0, "cacheWrite": 0}
+            message = {"role": "assistant", "content": [], "usage": u}
+            print(json.dumps({"type": "message_end", "message": message}))
+    if "FAKE_EARLY_FAILURE=1" in prompt and style == "codex":
+        failed = {"type": "turn.failed", "error": {"message": "early failure"}}
+        print(json.dumps(failed))
+    elif "FAKE_EARLY_FAILURE=1" in prompt and style == "pi":
+        failed = {"type": "auto_retry_end", "success": False, "finalError": "early"}
+        print(json.dumps(failed))
     noise = int((re.search(r"FAKE_NOISE=(\d+)", prompt) or [None, "0"])[1])
     if noise:  # a chatty agent: this many bytes of stdout before the result
         line = "noise from a chatty agent\n"

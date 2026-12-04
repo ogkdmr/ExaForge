@@ -9,8 +9,10 @@ one line at a time.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 STDOUT_FILE = "stdout.txt"
 STDERR_FILE = "stderr.txt"
@@ -55,3 +57,17 @@ def iter_lines(
             yield None
         elif line:
             yield line.decode("utf-8", errors="replace")
+
+
+def json_event(line: str | None) -> dict[str, Any] | None:
+    """One line of a JSONL event stream as an event (an object with a
+    ``type``), or ``None`` for anything else: other output, or a line
+    :func:`iter_lines` skipped."""
+    text = (line or "").strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        event = json.loads(text)
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) and "type" in event else None

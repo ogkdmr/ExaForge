@@ -73,7 +73,7 @@ from exaforge.swarm.harness.base import (
     harness_env,
     require_absolute,
 )
-from exaforge.swarm.harness.streams import STDOUT_FILE, iter_lines
+from exaforge.swarm.harness.streams import STDOUT_FILE, iter_lines, json_event
 from exaforge.swarm.private import private_dir, write_private
 
 PROVIDER_ID = "exaforge"
@@ -120,18 +120,6 @@ persistence = "none"
 
 
 _MAX_ERRORS = 20  # failure messages kept per attempt
-
-
-def _event(line: str | None) -> dict[str, Any] | None:
-    """One JSONL line as a Codex event, or ``None`` for anything else."""
-    text = (line or "").strip()
-    if not text.startswith("{"):
-        return None
-    try:
-        event = json.loads(text)
-    except ValueError:
-        return None
-    return event if isinstance(event, dict) and "type" in event else None
 
 
 def _toml_str(value: str) -> str:
@@ -245,7 +233,7 @@ class CodexAdapter(HarnessAdapter):
         meta: dict[str, Any] = {"commands": 0}
         events = skipped = 0
         for line in lines:
-            event = _event(line)
+            event = json_event(line)
             if event is None:
                 skipped += line is None
                 continue

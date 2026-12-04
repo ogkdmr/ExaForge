@@ -769,6 +769,19 @@ class TestPiParsing:
         result = PiAdapter().parse_result(0, out, "", tmp_path)
         assert result.ok and result.answer == final_text
 
+    def test_unread_final_message_fails(self, tmp_path: Path) -> None:
+        """The whole stdout file is read line by line, and a line over 1 MiB
+        is skipped: if that was the final message, the earlier "draft" must
+        not become the answer."""
+        start = {"type": "message_start", "message": {"role": "assistant"}}
+        draft = _pi_message("draft", stop="toolUse")
+        huge = _pi_message("x" * (1 << 20))
+        out = _pi_events(start, draft, start, huge, SETTLED)
+        (tmp_path / "stdout.txt").write_text(out)  # the runner's capture
+        result = PiAdapter().parse_result(0, out[-1000:], "", tmp_path)  # a tail
+        assert not result.ok and "not read in full" in result.error  # retried
+        assert result.meta["oversized_lines_skipped"] == 1
+
     def test_compaction_counts_against_the_budget(self, tmp_path: Path) -> None:
         """Pi's summary call when it compacts the context is no message: its
         tokens come only in compaction_end's result.usage."""

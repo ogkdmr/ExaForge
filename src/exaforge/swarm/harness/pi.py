@@ -25,6 +25,12 @@ What the mock showed, and why the flags are what they are:
   usage of the summary call when Pi compacts the context).
 * A last assistant message without text (only thinking blocks) is a
   failed attempt, which the runner retries.
+* The runner hands adapters only the tail of a long stdout, so
+  :meth:`parse_result` reads the whole ``stdout.txt`` line by line
+  (:func:`~exaforge.swarm.harness.streams.iter_lines`), keeping running
+  totals: usage and failures anywhere in the stream count.  An assistant
+  message that started but could not be read in full (a line over 1 MiB)
+  fails the attempt rather than leaving an earlier message as the answer.
 * **JSON mode exits 0 even when every model call failed** (connection
   refused, three retries): the failure is only in the events (an assistant
   message with ``stopReason: "error"`` and ``errorMessage``,
@@ -56,7 +62,7 @@ What the mock showed, and why the flags are what they are:
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +76,7 @@ from exaforge.swarm.harness.base import (
     TokenUsage,
     require_absolute,
 )
+from exaforge.swarm.harness.streams import STDOUT_FILE, iter_lines, json_event
 from exaforge.swarm.private import private_dir, write_private
 
 PROVIDER_ID = "exaforge"
@@ -103,6 +110,9 @@ _ISOLATION_FLAGS = (
 def pi_tools(tools: Sequence[str]) -> list[str]:
     """``agent.tools`` in Pi's names, de-duplicated, order kept."""
     return list(dict.fromkeys(TOOL_NAMES.get(t, t) for t in tools))
+
+
+_MAX_ERRORS = 20  # failure messages kept per attempt
 
 
 def _add_usage(usage: TokenUsage | None, u: object) -> TokenUsage | None:
@@ -204,35 +214,28 @@ class PiAdapter(HarnessAdapter):
     def parse_result(
         self, returncode: int, stdout: str, stderr: str, workdir: Path
     ) -> HarnessResult:
-        events: list[dict[str, Any]] = []
-        # Pi frames records with LF only. str.splitlines() would also split
-        # on U+2028/U+2029, which are valid inside JSON strings.
-        for line in stdout.split("\n"):
-            line = line.rstrip("\r")
-            if not line.startswith("{"):
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(event, dict) and "type" in event:
-                events.append(event)
-        if not any(e["type"] == "message_end" for e in events):
-            tail = stderr.strip()[-500:]
-            return HarnessResult(
-                ok=False,
-                malformed=True,
-                error=f"no Pi message events on stdout (exit {returncode})"
-                + (f": {tail}" if tail else ""),
-            )
-
+        # Usage and failure events are spread over the whole stream, while
+        # the runner hands over only its tail: read the file line by line,
+        # keeping running totals.  Pi frames records with LF only, as
+        # iter_lines splits; str.splitlines() would also split on
+        # U+2028/U+2029, which are valid inside JSON strings.
+        stream = workdir / STDOUT_FILE
+        lines: Iterable[str | None] = (
+            iter_lines(stream) if stream.is_file() else stdout.split("\n")
+        )
         last: dict[str, Any] | None = None  # the last assistant message
         usage: TokenUsage | None = None
-        meta: dict[str, Any] = {"events": len(events), "tool_calls": 0}
+        meta: dict[str, Any] = {"tool_calls": 0}
         errors: list[str] = []
-        num_turns = 0
+        num_turns = events = messages = skipped = 0
+        started = ended = 0  # assistant messages begun, and read in full
         settled = False
-        for event in events:
+        for line in lines:
+            event = json_event(line)
+            if event is None:
+                skipped += line is None
+                continue
+            events += 1
             kind = event["type"]
             if kind == "session":
                 meta["session_id"] = event.get("id")
@@ -243,21 +246,37 @@ class PiAdapter(HarnessAdapter):
                 if event.get("isError"):
                     meta["tool_errors"] = meta.get("tool_errors", 0) + 1
             elif kind == "auto_retry_end" and event.get("success") is False:
-                errors.append(f"retries exhausted: {event.get('finalError')}")
+                if len(errors) < _MAX_ERRORS:
+                    errors.append(f"retries exhausted: {event.get('finalError')}")
             elif kind == "agent_settled":
                 settled = True
-                if event.get("aborted"):
+                if event.get("aborted") and len(errors) < _MAX_ERRORS:
                     errors.append("the run was aborted")
             elif kind == "compaction_end":
                 # The summary call of a compaction is no message: its tokens
                 # are only here.
                 usage = _add_usage(usage, (event.get("result") or {}).get("usage"))
+            elif kind == "message_start":
+                started += (event.get("message") or {}).get("role") == "assistant"
             elif kind == "message_end":
+                messages += 1
                 message = event.get("message") or {}
                 if message.get("role") != "assistant":
                     continue
+                ended += 1
                 last = message
                 usage = _add_usage(usage, message.get("usage"))
+        meta["events"] = events
+        if skipped:
+            meta["oversized_lines_skipped"] = skipped
+        if not messages:
+            tail = stderr.strip()[-500:]
+            return HarnessResult(
+                ok=False,
+                malformed=True,
+                error=f"no Pi message events on stdout (exit {returncode})"
+                + (f": {tail}" if tail else ""),
+            )
 
         answer = None
         if last is not None:
@@ -275,6 +294,10 @@ class PiAdapter(HarnessAdapter):
                 errors.insert(
                     0, "stopped at the output token limit (stopReason=length)"
                 )
+        if started > ended:
+            # A message_end that could not be read (a line over iter_lines's
+            # limit, or cut off): the last one read may not be the answer.
+            errors.insert(0, "an assistant message was not read in full")
         if answer is None and not errors:
             # Thinking only, or no assistant message at all: retried, not
             # handed to the task as a missing answer (which would be final).

@@ -15,6 +15,7 @@ from exaforge.config import (
     ClientConfig,
     ExaForgeConfig,
     GenerationTaskConfig,
+    JsonlReaderConfig,
     JsonlWriterConfig,
     TextDirectoryReaderConfig,
 )
@@ -139,6 +140,44 @@ class TestOrchestrator:
         s2 = await orch2.run()
         assert s2["completed"] == 0
         assert s2["total"] == 0
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_resume_from_a_checkpoint_with_old_fallback_ids(
+        self, tmp_dir: Path
+    ) -> None:
+        """Review of #31: JSONL records without an ID are named <stem>_<n>
+        after their line, and the checkpoint holds those names.  A's U+2028
+        cut it in two for the reader that numbered lines with
+        str.splitlines(): it could not parse A and named B data_3, C data_4.
+        Resuming from its checkpoint with B done must leave exactly A and C;
+        numbered by LF lines (C data_3), C was skipped and B run again."""
+        respx.post("http://node1:8000/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_chat_ok("ok"))
+        )
+        input_dir = tmp_dir / "input"
+        input_dir.mkdir()
+        texts = ["A one\u2028A two", "B", "C"]
+        (input_dir / "data.jsonl").write_text(
+            "".join(json.dumps({"text": t}, ensure_ascii=False) + "\n" for t in texts),
+            encoding="utf-8",
+        )
+        (tmp_dir / "checkpoint.json").write_text(json.dumps({"completed": ["data_3"]}))
+        cfg = _config(tmp_dir).model_copy(
+            update={"reader": JsonlReaderConfig(input_dir=input_dir)}
+        )
+        summary = await Orchestrator(cfg, _pool()).run()
+        assert summary["completed"] == 2 and summary["failed"] == 0
+        written = [
+            json.loads(line)
+            for f in sorted((tmp_dir / "output").glob("*.jsonl"))
+            for line in f.read_text(encoding="utf-8").split("\n")
+            if line
+        ]
+        done = {r["id"]: r["original_record"]["text"] for r in written}
+        assert done == {"data_1": texts[0], "data_4": texts[2]}
+        checkpoint = json.loads((tmp_dir / "checkpoint.json").read_text())
+        assert sorted(checkpoint["completed"]) == ["data_1", "data_3", "data_4"]
 
     @pytest.mark.asyncio
     @respx.mock

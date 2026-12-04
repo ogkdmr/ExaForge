@@ -8,20 +8,84 @@ output.
 Supports the two-phase scan / read_by_ids workflow so the orchestrator
 can discover IDs cheaply, filter via the checkpoint, and only parse the
 lines that will actually be processed.
+
+Lines are split on LF only, as JSONL is framed.  A record without the ID
+field gets ``<file stem>_<n>``, with *n* its line number as this reader has
+always counted lines, which checkpoints hold (see :func:`_numbered_values`).
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from exaforge.config import JsonlReaderConfig
 
 from .base import BaseReader, InputItem
 
+if TYPE_CHECKING:
+    from collections.abc import Container, Iterator
+
 logger = logging.getLogger(__name__)
+
+#: Where str.splitlines(), which this reader split files with before it split
+#: on LF only, also breaks lines: CR (read_text() already makes CR and CRLF
+#: LF), VT, FF, FS, GS, RS, U+0085, U+2028 and U+2029.
+_OLD_BREAKS = re.compile("[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _numbered_values(
+    raw: str, wanted: Container[int] | None = None
+) -> Iterator[tuple[int, Any]]:
+    """The JSON values of a JSONL text, each with its line number as this
+    reader counted lines when it split them with ``str.splitlines()``, from 1.
+
+    Those numbers make the fallback IDs (``<stem>_<n>``) that checkpoints
+    hold, so they stay: a resumed job must not take one record's checkpoint
+    entry for another's.  Each LF line spans one old line plus one per old
+    break in it.  A line that is one JSON value gets the old number of the
+    line the value starts on.  A line that is not is read the old way, piece
+    by piece, so values the old reader found between old breaks keep their
+    numbers.  A record the old reader could not parse at all (an old break
+    in one of its strings cut it) gets the old number of its first piece,
+    which no record had.  Only a piece of a string that the old reader took
+    for a record (an empty ``{}`` between two old breaks in a string) is no
+    record any more; no number names another record than before.
+
+    With *wanted*, only the lines spanning a wanted number are parsed.
+    """
+    first = 1  # the old number of the current LF line's first piece
+    for line in raw.split("\n"):
+        span = 1 + len(_OLD_BREAKS.findall(line)) - line.endswith("\r")
+        if wanted is None or any(n in wanted for n in range(first, first + span)):
+            yield from _line_values(line, first)
+        first += span
+
+
+def _line_values(line: str, first: int) -> Iterator[tuple[int, Any]]:
+    """The JSON value(s) of one LF line whose first old line is *first*."""
+    text = line.strip()  # also the CR of a CRLF
+    if not text:
+        return
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    else:
+        lead = line[: len(line) - len(line.lstrip())]
+        yield first + len(_OLD_BREAKS.findall(lead)), value
+        return
+    for offset, piece in enumerate(line.splitlines()):  # as the old reader did
+        piece = piece.strip()
+        if not piece:
+            continue
+        try:
+            yield first + offset, json.loads(piece)
+        except json.JSONDecodeError:
+            continue
 
 
 class JsonlReader(BaseReader):
@@ -76,17 +140,7 @@ class JsonlReader(BaseReader):
 
         for p in files:
             raw = p.read_text(encoding="utf-8", errors="replace")
-            # LF only, as JSONL is framed (and as read_by_ids counts lines): a
-            # record's strings may hold U+0085, U+2028 or U+2029 raw, which
-            # str.splitlines() splits at too.  strip() takes a CRLF's CR.
-            for line_no, line in enumerate(raw.split("\n"), start=1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
+            for line_no, record in _numbered_values(raw):
                 if not isinstance(record, dict):
                     logger.warning(
                         "%s:%d is not a JSON object — skipping", p.name, line_no
@@ -135,17 +189,8 @@ class JsonlReader(BaseReader):
 
         for fpath, line_numbers in by_file.items():
             raw = fpath.read_text(encoding="utf-8", errors="replace")
-            for line_no, line in enumerate(raw.split("\n"), start=1):  # as indexed
-                if line_no not in line_numbers:
-                    continue
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(record, dict):
+            for line_no, record in _numbered_values(raw, wanted=line_numbers):
+                if line_no not in line_numbers or not isinstance(record, dict):
                     continue
 
                 text = str(record.get(self.config.text_field, ""))

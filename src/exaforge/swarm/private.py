@@ -52,10 +52,14 @@ def open_nofollow(path: Path, flags: int, mode: int = FILE_MODE) -> int:
     return fd
 
 
-def private_dir(path: Path) -> Path:
+def private_dir(path: Path, *, follow_symlinks: bool = True) -> Path:
     """Create *path* and any missing parents as ``0700`` directories, and
-    tighten *path* itself if it already existed."""
+    tighten *path* itself if it already existed.  With
+    ``follow_symlinks=False`` a symlink at *path* is refused rather than
+    followed (for directories at predictable, shared locations)."""
     path = Path(path)
+    if not follow_symlinks and path.is_symlink():
+        raise PermissionError(f"{path} is a symbolic link; refusing to use it")
     missing = []
     node = path
     while not node.exists():

@@ -317,8 +317,8 @@ class AgentRunner:
             return await self._run(items)
 
     async def _run(self, items: Iterable[dict[str, Any] | BadLine]) -> dict[str, Any]:
-        if self._shared_root is not None:
-            private_dir(self._shared_root)
+        if self._shared_root is not None:  # predictable name, shared directory
+            private_dir(self._shared_root, follow_symlinks=False)
         private_dir(self.work_root)
         results_path = self.out_dir / RESULTS_FILE
         quarantine_path = self.out_dir / QUARANTINE_FILE

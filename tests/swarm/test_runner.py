@@ -817,3 +817,34 @@ async def test_codex_events_before_a_long_output_still_count(
     results, quarantine = outputs(runner)
     assert results == [], "the early event was ignored"
     assert quarantine[0]["status"] == status
+
+
+async def test_a_symlinked_default_scratch_root_is_refused(
+    tmp_path: Path,
+    echo_bundle: Path,
+    fake_harness: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review follow-up: a link planted at the predictable default scratch
+    root was followed, and its target chmodded to 0700."""
+    import getpass
+    import os
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    target = tmp_path / "somewhere-of-mine"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    (tmp_path / f"exaforge-swarm-{getpass.getuser()}").symlink_to(
+        target, target_is_directory=True
+    )
+    runner = AgentRunner(
+        load_bundle(echo_bundle),
+        OpenClaudeAdapter(fake_harness),
+        Scheduler([SwarmEndpoint(ENDPOINT, "toy-model")]),
+        tmp_path / "out",
+        config=RunnerConfig(timeout_s=30, max_retries=0),
+    )  # default scratch root
+    with pytest.raises(PermissionError, match="symbolic link"):
+        await runner.run([echo_item("a")])
+    assert _mode(target) == 0o755 and list(target.iterdir()) == []

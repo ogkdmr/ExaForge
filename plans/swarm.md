@@ -252,3 +252,25 @@ Worktree `~/wt/exaforge-ergo`, branch `ergo-backend` off main `1a2dd19`, draft P
   - Pi and Hermes adapters (#8, #9);
   - a separate-placement run on several nodes (Phase 2);
   - KV-aware admission against a live Ergo endpoint (#22) at realistic agent context lengths.
+
+### 2026-12-04: swarm hardening after the review of #23/#24 (branch `swarm-hardening`)
+- **Why:** review findings posted as PR *conversation* comments on #23 and #24 (not inline) were missed before the merge. Lesson: read both `pulls/<n>/comments` (inline) and `issues/<n>/comments` (conversation) before merging. Fixed on a fresh branch from main `c44a595`, one commit and one regression test per finding; each test failed on the code before its fix.
+- **Done:**
+  1. **Cross-job resume** (9546a86): `<out>/run_manifest.json` records the job identity: the bundle hash (every file; `__pycache__`, `.pyc`, `.git`, and an `--out`/scratch dir inside the bundle skipped; plus a template or schema from outside), the items-file hash, the harness and the served model(s). A resume with a different identity, or with results but no manifest, stops before writing anything unless `--force-resume`. Endpoints are recorded but deliberately **not compared**: every allocation brings new hostnames, so comparing them would refuse every legitimate resume.
+  2. **Concurrent runs on one `--out`** (b89e92d): an exclusive non-blocking `flock` on `<out>/.lock`, held by `AgentRunner.run` from the tail repair to the last append. The CLI probes it before writing anything. The error names the holder (pid, host, start time). The kernel releases it on exit, so there are no stale locks. On a file system without `flock` support the run proceeds with a warning.
+  3. **Scratch confidentiality** (f05e44a): `swarm/private.py`. Workdirs, agent homes, the output dir and every file the swarm writes (results, quarantine, summary, monitor, job, manifest, lock, torn-tail sidecar, prompt, stdout, stderr) are `0700`/`0600`, set explicitly after creation. `Path.mkdir(parents=True)` ignores `mode` for parents, and a umask of `777` would otherwise give `0000`. Existing directories and files are tightened, and the default `/tmp` scratch root is refused if another user owns it. `codex.py` was left alone (PR #25 rewrites it); its files sit inside the `0700` workdir.
+  4. **Relative PATH entries** (1b3d42f): after the healthcheck, the local placement pins `harness.binary` to the absolute path the check found.
+  5. **Proxy exemptions** (3b08e72): `no_proxy` and `NO_PROXY` are merged, the host added, and the result written to both; `*` stays the sole value.
+  6. **Attempt-path collisions** (772ca42): `item_key` ends in the ID's full SHA-256. `'x'*48+'7376'` and `'x'*48+'74403'` collided on the old 32-bit digest.
+  7. **Unbounded capture** (c437d90): the runner reads at most the last 16 MiB of stdout and 16 KiB of stderr. The quarantine record keeps the stdout *tail* (1 MiB) with `stdout_truncated`. The test checks the memory bound with `tracemalloc`.
+  8. **Probe** (c4e1e09, from #24): `scripts/vllm_probe.py` also JSON-decodes tool-call arguments and checks every string in them, keys included, so `<ctrl3>` no longer passes.
+- **Tests:** 493 pass, 2 opt-in skipped (the real-harness opt-in run passes with Claude Code and OpenClaude).
+- **Rebase notes for PR #25 (`more-harnesses`):**
+  - `harness/base.py` changes are an import, the `add_no_proxy` body, and 2 lines in `base_env`/`write_prompt`; none touch PR #25's hunks.
+  - `cli.py` gains a `--force-resume` option and one name in an `except` tuple.
+  - `scheduler.py` is untouched.
+- **Open risks / next:**
+  - A chatty agent can still fill node-local disk: only reads are capped. A size watcher or `RLIMIT_FSIZE` on the harness would bound that, but the rlimit would also cap files the agent legitimately writes.
+  - On Lustre, the lock protects across nodes only with the `flock` mount option (`localflock` is per node; `noflock` falls back to the warning).
+  - `--force-resume` overwrites the manifest's identity; per-run history stays in `job-<run_id>.yaml`.
+  - Codex's `--output-last-message` file is still read whole (the agent's answer, bounded by model output).

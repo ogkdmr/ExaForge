@@ -20,7 +20,8 @@ per-call ``max_tokens``, and the toolsets from ``agent.tools``.  Then::
 What the mock showed, and why the settings are what they are:
 
 * ``-Q`` prints only the final answer on stdout and ``session_id: <id>``
-  on stderr (output without it is treated as malformed); the exit code is
+  on stderr (output without that stderr line is treated as malformed; the
+  answer is never edited); the exit code is
   0 on success, 1 when the run failed (the error then replaces the answer
   on stdout).  Token usage, API calls and tool calls are read from the
   session's row in ``HERMES_HOME/state.db``.
@@ -333,9 +334,11 @@ class HermesAdapter(HarnessAdapter):
     ) -> HarnessResult:
         # -Q reports the session on stderr whether the run worked or not;
         # without it this is not a Hermes result (a crash, a usage error).
-        found = _SESSION_ID.findall(stderr) or _SESSION_ID.findall(stdout)
+        # stdout is the answer and is never edited: a line of it that looks
+        # like "session_id: ..." belongs to the answer.
+        found = _SESSION_ID.findall(stderr)
         session_id = found[-1] if found else None
-        text = _SESSION_ID.sub("", stdout).strip()
+        text = stdout.strip()
         if session_id is None:
             tail = (stderr.strip() or text)[-500:]
             return HarnessResult(

@@ -973,6 +973,18 @@ class TestHermesParsing:
         assert result.num_turns == 2 and result.meta["tool_calls"] == 1
         assert result.meta["session_id"] == "s1"
 
+    def test_answer_is_never_edited(self, tmp_path: Path) -> None:
+        """-Q prints the session on stderr only, so a line of the answer
+        that looks like it ("session_id: ...") is part of the answer."""
+        answer = "report\nsession_id: 1ABC_entity_2\nend"
+        result = HermesAdapter().parse_result(
+            0, answer + "\n", "\nsession_id: s1\n", tmp_path
+        )
+        assert result.ok and result.answer == answer
+        assert result.meta["session_id"] == "s1"
+        # Without the stderr line there is no Hermes session, whatever stdout says.
+        assert HermesAdapter().parse_result(0, answer, "", tmp_path).malformed
+
     def test_no_state_db(self, tmp_path: Path) -> None:
         result = HermesAdapter().parse_result(0, "answer", "session_id: s9", tmp_path)
         assert result.ok and result.answer == "answer" and result.usage is None

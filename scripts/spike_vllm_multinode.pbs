@@ -108,24 +108,49 @@ fi
 # SWARM_HARNESSES (default: openclaude claude_code; also codex, pi, hermes; space- or
 # comma-separated, e.g. qsub -v "SWARM_TOY=1,SWARM_HARNESSES='codex,pi,hermes'").
 # Hermes lives in its own venv: HERMES_BIN (default ~/.venvs/hermes-agent/bin/hermes).
+# SWARM_K agents run at once (default 4). SWARM_ITEMS=<n> runs n tasks instead of the
+# bundle's 8, its words repeated with fresh ids: SWARM_K=32,SWARM_ITEMS=64 starts 32
+# agents at the same instant (issue #29). retried=<n> counts the tasks whose first
+# attempt crashed or timed out.
 # Results: $OUT/swarm_<harness>/.
 if [ "${SWARM_TOY:-0}" = 1 ]; then
   SWARM_PY=${SWARM_PY:-$HOME/.conda/envs/exaforge-env/bin/python}
   HARNESS_LIST=${SWARM_HARNESSES:-openclaude claude_code}
+  ITEMS=$REPO/examples/toy_echo/items.jsonl
+  if [ -n "${SWARM_ITEMS:-}" ]; then
+    ITEMS=$OUT/swarm_items.jsonl
+    "$SWARM_PY" - "$REPO/examples/toy_echo/items.jsonl" "$SWARM_ITEMS" >"$ITEMS" <<'EOF'
+import json, sys
+words = [json.loads(line)["word"] for line in open(sys.argv[1]) if line.strip()]
+for i in range(int(sys.argv[2])):
+    print(json.dumps({"id": f"toy-{i + 1:03d}", "word": words[i % len(words)]}))
+EOF
+    [ -s "$ITEMS" ] || { log "FATAL: SWARM_ITEMS=$SWARM_ITEMS gave no tasks"; exit 1; }
+  fi
+  # What caps threads on this node: Codex agents crashed or hung when it refused more (#29).
+  cg=$(awk -F: '$1 == "0" {print $3}' /proc/self/cgroup)
+  log "thread limits: nproc=$(nproc) ulimit -u=$(ulimit -u)" \
+      "pids.max=$(cat "/sys/fs/cgroup$cg/pids.max" 2>/dev/null || echo n/a)" \
+      "threads-max=$(cat /proc/sys/kernel/threads-max)" \
+      "overcommit=$(cat /proc/sys/vm/overcommit_memory)" \
+      "$(awk '/^(CommitLimit|Committed_AS):/ {printf "%s=%dG ", substr($1, 1, length($1) - 1), $2 / 1048576}' /proc/meminfo)" \
+      "user threads=$(ps -L -u "$USER" --no-headers | wc -l)"
   for h in ${HARNESS_LIST//,/ }; do
     log "toy swarm: harness=$h"
     bin=()
     [ "$h" = hermes ] && bin=(--harness-bin "${HERMES_BIN:-$HOME/.venvs/hermes-agent/bin/hermes}")
     PYTHONPATH="$REPO/src" timeout 900 "$SWARM_PY" -m exaforge swarm run \
-      --bundle "$REPO/examples/toy_echo" --items "$REPO/examples/toy_echo/items.jsonl" \
+      --bundle "$REPO/examples/toy_echo" --items "$ITEMS" \
       --endpoints "$OUT/endpoints.txt" --model "$SERVED_MODEL_NAME" --harness "$h" "${bin[@]}" \
-      -k 4 --out "$OUT/swarm_$h" >"$OUT/swarm_$h.log" 2>&1
+      -k "${SWARM_K:-4}" --out "$OUT/swarm_$h" >"$OUT/swarm_$h.log" 2>&1
     rc=$?
     ok=$(cat "$OUT/swarm_$h/results.jsonl" 2>/dev/null | wc -l)
     bad=$(cat "$OUT/swarm_$h/quarantine.jsonl" 2>/dev/null | wc -l)
-    items=$(wc -l <"$REPO/examples/toy_echo/items.jsonl")
+    retried=$(cat "$OUT/swarm_$h"/{results,quarantine}.jsonl 2>/dev/null |
+              grep -cE '"attempts": ([2-9]|[1-9][0-9]+),')
+    items=$(wc -l <"$ITEMS")
     verdict=PASS; [ "$rc" -ne 0 ] || [ "$ok" -lt "$items" ] && verdict=FAIL   # 0 results is a failure
-    log "toy swarm $h $verdict exit=$rc ok=$ok/$items quarantined=$bad"
+    log "toy swarm $h $verdict exit=$rc ok=$ok/$items quarantined=$bad retried=$retried"
   done
 fi
 

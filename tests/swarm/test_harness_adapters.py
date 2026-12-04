@@ -662,8 +662,9 @@ class TestPi:
         assert provider["models"] == [
             {"id": "ergo", "maxTokens": 8192, "contextWindow": 131072}
         ]
-        assert adapter.output_tokens_per_call() == 8192
-        assert PiAdapter().output_tokens_per_call() == 16384  # Pi's default
+        # Pi fits each request to the room left in contextWindow.
+        assert adapter.output_tokens_per_call() is None
+        assert PiAdapter().output_tokens_per_call() is None
         for bad in (0, -1, "8k", True):
             with pytest.raises(ValueError, match="positive integer"):
                 PiAdapter(max_output_tokens=bad)  # type: ignore[arg-type]

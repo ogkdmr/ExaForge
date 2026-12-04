@@ -603,6 +603,23 @@ def test_output_headroom_check(caplog: pytest.LogCaptureFixture) -> None:
     )
 
 
+def test_pi_fits_its_output_to_the_context(caplog: pytest.LogCaptureFixture) -> None:
+    """Pi lowers each call's max_tokens to the room the prompt leaves in the
+    context window it is given (the endpoint's max_model_len), so its
+    ceiling (16384 by default) is no fixed request: an 8192-token endpoint
+    is usable."""
+    import logging
+
+    from exaforge.swarm.harness import PiAdapter
+    from exaforge.swarm.placement.local import check_output_headroom
+
+    small = SwarmEndpoint("http://b:8000", "m", max_model_len=8192)
+    with caplog.at_level(logging.WARNING):
+        check_output_headroom(PiAdapter(), [small], 6000)
+        check_output_headroom(PiAdapter(max_output_tokens=65536), [small], None)
+    assert caplog.records == []
+
+
 def test_claude_code_max_tokens_beyond_the_context_stops_the_run(
     tmp_path: Path,
     endpoints_txt: Path,

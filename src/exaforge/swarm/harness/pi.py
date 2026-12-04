@@ -43,8 +43,12 @@ What the mock showed, and why the flags are what they are:
 * The ``bash`` tool runs a non-login shell with the agent's environment
   (plus ``PI_*`` session variables).
 * Each call asks for ``max_completion_tokens`` = the model's ``maxTokens``
-  (Pi's default 16384; the ``max_output_tokens`` option), and
-  ``contextWindow`` is the endpoint's ``max_model_len`` when known.
+  (Pi's default 16384; the ``max_output_tokens`` option), lowered to the
+  room the prompt leaves in ``contextWindow`` less a margin (4096 tokens, or
+  15% of the prompt; ``clampMaxTokensToContext``).  ``contextWindow`` is the
+  endpoint's ``max_model_len`` when known, else Pi's default 128000.  So the
+  ceiling does not take room from prompts, and the run's output-headroom
+  check does not apply to Pi.
   Streaming usage is requested (``stream_options.include_usage``), which
   vLLM honours, so token budgets apply.
 """
@@ -82,10 +86,6 @@ TOOL_NAMES = {
     "LS": "ls",
 }
 BUILTIN_TOOLS = frozenset(TOOL_NAMES.values())
-
-#: What Pi 1.8.0 requests per call for a ``models.json`` model without
-#: ``maxTokens``.
-DEFAULT_MAX_OUTPUT_TOKENS = 16384
 
 _ISOLATION_FLAGS = (
     "--offline",
@@ -297,8 +297,10 @@ class PiAdapter(HarnessAdapter):
             meta=meta,
         )
 
-    def output_tokens_per_call(self) -> int:
-        return self.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS
+    def output_tokens_per_call(self) -> int | None:
+        # No fixed request: Pi lowers each call's max_tokens to the room the
+        # prompt leaves in contextWindow (the endpoint's max_model_len).
+        return None
 
     def check_tools(self, tools: Sequence[str]) -> list[str]:
         unknown = sorted(set(pi_tools(tools)) - BUILTIN_TOOLS)

@@ -20,9 +20,9 @@ the served model, and a dummy key read from :data:`KEY_ENV`.  Then::
 What the mock showed, and why the flags are what they are:
 
 * Piped stdin becomes the prompt; ``--mode json`` prints LF-framed JSONL
-  events
-  (``message_end`` per message with ``usage`` and ``stopReason``,
-  ``tool_execution_end``, ``agent_settled``).
+  events (``message_end`` per message with ``usage`` and ``stopReason``,
+  ``tool_execution_end``, ``agent_settled``; ``compaction_end`` with the
+  usage of the summary call when Pi compacts the context).
 * A last assistant message without text (only thinking blocks) is a
   failed attempt, which the runner retries.
 * **JSON mode exits 0 even when every model call failed** (connection
@@ -102,6 +102,18 @@ _ISOLATION_FLAGS = (
 def pi_tools(tools: Sequence[str]) -> list[str]:
     """``agent.tools`` in Pi's names, de-duplicated, order kept."""
     return list(dict.fromkeys(TOOL_NAMES.get(t, t) for t in tools))
+
+
+def _add_usage(usage: TokenUsage | None, u: object) -> TokenUsage | None:
+    """*usage* plus a Pi ``usage`` record (``None`` if there is none yet)."""
+    if not isinstance(u, dict):
+        return usage
+    usage = usage or TokenUsage()
+    usage.input_tokens += sum(
+        int(u.get(k) or 0) for k in ("input", "cacheRead", "cacheWrite")
+    )
+    usage.output_tokens += int(u.get("output") or 0)
+    return usage
 
 
 class PiAdapter(HarnessAdapter):
@@ -235,18 +247,16 @@ class PiAdapter(HarnessAdapter):
                 settled = True
                 if event.get("aborted"):
                     errors.append("the run was aborted")
+            elif kind == "compaction_end":
+                # The summary call of a compaction is no message: its tokens
+                # are only here.
+                usage = _add_usage(usage, (event.get("result") or {}).get("usage"))
             elif kind == "message_end":
                 message = event.get("message") or {}
                 if message.get("role") != "assistant":
                     continue
                 last = message
-                u = message.get("usage")
-                if isinstance(u, dict):
-                    usage = usage or TokenUsage()
-                    usage.input_tokens += sum(
-                        int(u.get(k) or 0) for k in ("input", "cacheRead", "cacheWrite")
-                    )
-                    usage.output_tokens += int(u.get("output") or 0)
+                usage = _add_usage(usage, message.get("usage"))
 
         answer = None
         if last is not None:

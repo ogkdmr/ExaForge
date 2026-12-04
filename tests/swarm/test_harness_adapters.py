@@ -748,6 +748,32 @@ class TestPiParsing:
         result = PiAdapter().parse_result(0, out, "", tmp_path)
         assert result.ok and result.answer == final_text
 
+    def test_compaction_counts_against_the_budget(self, tmp_path: Path) -> None:
+        """Pi's summary call when it compacts the context is no message: its
+        tokens come only in compaction_end's result.usage."""
+        summary_usage = {"input": 9000, "output": 700, "cacheRead": 0, "cacheWrite": 0}
+        out = _pi_events(
+            _pi_message("", stop="toolUse"),
+            {
+                "type": "compaction_end",
+                "reason": "threshold",
+                "result": {
+                    "summary": "s",
+                    "tokensBefore": 9000,
+                    "usage": summary_usage,
+                },
+                "aborted": False,
+                "willRetry": False,
+            },
+            {"type": "compaction_end", "reason": "overflow", "result": None},
+            _pi_message('{"a": 1}'),
+            SETTLED,
+        )
+        result = PiAdapter().parse_result(0, out, "", tmp_path)
+        assert result.ok and result.usage is not None
+        assert result.usage.input_tokens == 2 * 150 + 9000
+        assert result.usage.output_tokens == 2 * 20 + 700
+
     def test_thinking_only_answer_fails(self, tmp_path: Path) -> None:
         """A last message with only thinking and stopReason "stop" carries no
         answer: a failed attempt, which the runner retries (an answer the

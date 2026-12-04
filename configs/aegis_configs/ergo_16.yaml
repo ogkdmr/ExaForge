@@ -16,6 +16,10 @@ startup_timeout: 1800   # job-wide; the per-model value below says the same
 # free for vLLM's workers (jobs 9158909 and 9159562 left 574 GB available).
 stage_dirs: [/tmp, /dev/shm]
 ram_headroom_gb: 200
+# 8 weight broadcasts at once: 626 GB staged in 153-191 s on 2 nodes, against
+# ~830 s one at a time (Aegis PR #8; jobs 9159878, 9160005).  16 exhausted the
+# Slingshot NICs' CXI resources (job 9159963), so 8 is the Aurora setting.
+stage_streams: 8
 
 models:
   - model: ergo                 # also the served model name (--served-model-name ergo)

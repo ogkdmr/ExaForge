@@ -1,4 +1,4 @@
-"""Checks for the Ergo Aegis configs (fields of Aegis >= e8704d5, the pyproject pin)."""
+"""Checks for the Ergo Aegis configs (fields of Aegis >= 2dd157e, the pyproject pin)."""
 
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ class TestErgoConfig:
         cfg = _load("ergo.yaml")
         assert cfg["stage_dirs"] == ["/tmp", "/dev/shm"]
         assert cfg["ram_headroom_gb"] == 200
+        assert cfg["stage_streams"] == 8   # 16 exhausted the NICs (job 9159963)
 
     def test_one_twelve_tile_instance(self) -> None:
         (m,) = _load("ergo.yaml")["models"]

@@ -440,3 +440,10 @@ Worktree `~/wt/exaforge-harness`, branch `more-harnesses` off main `c44a595`. Lo
   2. An agent that hangs before its first event still costs the whole wall-clock budget; a start-up watchdog (no output for N s) would retry it sooner.
   3. An aborting agent dumps core into its workdir (`ulimit -c` is unlimited and `core_pattern` is `core` on the login node): about 80 MB per Codex abort. The runner deletes it with the workdir, but `--keep-workdirs` keeps every one; `RLIMIT_CORE=0` for agents would avoid that.
   4. Upstream: notify drops its event loop's spawn error, and Codex sizes its runtime by the CPU count (openai/codex).
+
+### 2026-12-04 (evening): Aegis pinned to 2dd157e; the Ergo configs stage with 8 streams
+- **The pin:** `pyproject.toml` now pins Aegis 2dd157e, its main after PR #8 (concurrent weight staging).
+- **The configs:** `configs/aegis_configs/ergo.yaml` and `ergo_16.yaml` set `stage_streams: 8`.
+  - On 2 Aurora nodes, 8 streams staged Ergo's 626 GB in 153–191 s, against ~830 s one at a time (jobs 9159878, 9160005), so an Ergo cold start through Aegis is ~5.3 min.
+  - 16 streams exhausted the Slingshot NICs' CXI resources (job 9159963).
+- **Not run on a node:** the 16-node config with 8 streams.

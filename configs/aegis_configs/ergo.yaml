@@ -2,13 +2,13 @@
 # per node at TP=4 x PP=3 over all 12 tiles; one node on the debug queue.
 # 16 nodes: ergo_16.yaml (keep the two in sync).
 #
-# Needs Aegis >= e8704d5 (main after Aegis PR #7; the pin in pyproject.toml)
+# Needs Aegis >= 2dd157e (main after Aegis PR #8; the pin in pyproject.toml)
 # for frameworks_module, pipeline_parallel_size, env, dtype/trust_remote_code/
 # enforce_eager, numa, prewarm, per-model startup_timeout, plain-directory
-# model_source and stage_dirs.  An older Aegis ignores those keys: it would
-# size each instance from TP alone (4 tiles, 3 per node, no PP) and fail to
-# load the model.  `aegis submit` runs the aegis in aegis_env, so that
-# environment needs this version too.
+# model_source, stage_dirs and stage_streams.  An older Aegis ignores those
+# keys: it would size each instance from TP alone (4 tiles, 3 per node, no
+# PP) and fail to load the model.  `aegis submit` runs the aegis in
+# aegis_env, so that environment needs this version too.
 # The serving recipe is Ergo-Aurora-Deploy scripts/serve_ergo.sh; the same
 # server under the ExaForge spike is scripts/presets/ergo.env.
 # HF token: not needed (local weights); Aegis reads $HF_TOKEN if set.
@@ -27,6 +27,10 @@ startup_timeout: 1800   # job-wide; the per-model value below says the same
 # free for vLLM's workers (jobs 9158909 and 9159562 left 574 GB available).
 stage_dirs: [/tmp, /dev/shm]
 ram_headroom_gb: 200
+# 8 weight broadcasts at once: 626 GB staged in 153-191 s on 2 nodes, against
+# ~830 s one at a time (Aegis PR #8; jobs 9159878, 9160005).  16 exhausted the
+# Slingshot NICs' CXI resources (job 9159963), so 8 is the Aurora setting.
+stage_streams: 8
 
 models:
   - model: ergo                 # also the served model name (--served-model-name ergo)

@@ -125,14 +125,17 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
         metrics_interval_s=metrics.interval_s,
         max_kv_usage=metrics.max_kv_usage,
     )
-    identity = job_identity(
-        job,
-        task,
-        endpoints,
-        harness=harness,
-        harness_version=report.version,
-        config=config,
-    )
+    try:
+        identity = job_identity(
+            job,
+            task,
+            endpoints,
+            harness=harness,
+            harness_version=report.version,
+            config=config,
+        )
+    except (OSError, ValueError) as exc:
+        raise SwarmSetupError(f"Cannot fingerprint the job: {exc}") from None
     runner = AgentRunner(
         task,
         harness,

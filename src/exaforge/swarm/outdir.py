@@ -142,10 +142,17 @@ def bundle_sha256(bundle_dir: Path, extra_files: Iterable[Path] = ()) -> str:
     in it (``__pycache__``, ``*.pyc`` and ``.git`` skipped), plus
     *extra_files* it uses from elsewhere (a template or schema).  Run
     output and scratch never live inside a bundle (the CLI refuses it), so
-    nothing else is left out."""
+    nothing else is left out.  A symlinked directory, whose files a
+    directory walk would miss, is refused with ``ValueError``."""
     root = Path(bundle_dir).resolve()
     files = []
     for path in sorted(root.rglob("*")):
+        if path.is_symlink() and path.is_dir():
+            # rglob does not enter it, so its files would be left out.
+            raise ValueError(
+                f"bundle {root} contains a symlinked directory, "
+                f"{path.relative_to(root)}; copy it into the bundle instead"
+            )
         if not path.is_file() or path.suffix == ".pyc":
             continue
         if {"__pycache__", ".git"} & set(path.relative_to(root).parts):

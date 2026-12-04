@@ -315,3 +315,65 @@ def test_scheduling_settings_do_not_change_the_job(job) -> None:
     assert job().exit_code == 0
     again = job("-k", "2", "--max-retries", "3")
     assert again.exit_code == 0, again.output
+
+
+def test_a_symlinked_directory_in_the_bundle_is_refused(
+    tmp_path: Path, fake_harness: str
+) -> None:
+    """Review follow-up: rglob does not enter directory symlinks, so task
+    code loaded through one (entry_point impl.task:...) was missing from
+    the bundle hash."""
+    bundle = tmp_path / "bundle"
+    shutil.copytree(TOY, bundle, ignore=shutil.ignore_patterns("__pycache__"))
+    elsewhere = tmp_path / "elsewhere" / "impl"
+    elsewhere.mkdir(parents=True)
+    (bundle / "task.py").rename(elsewhere / "task.py")
+    (bundle / "impl").symlink_to(elsewhere, target_is_directory=True)
+    manifest = (bundle / "task.yaml").read_text()
+    (bundle / "task.yaml").write_text(
+        manifest.replace(
+            "entry_point: task:ToyEchoTask", "entry_point: impl.task:ToyEchoTask"
+        )
+    )
+    endpoints = tmp_path / "endpoints.txt"
+    endpoints.write_text("node1:8000\n")
+    result = cli.invoke(
+        app,
+        [
+            "swarm",
+            "run",
+            "--bundle",
+            str(bundle),
+            "--items",
+            str(bundle / "items.jsonl"),
+            "--endpoints",
+            str(endpoints),
+            "--harness",
+            "openclaude",
+            "--model",
+            "m",
+            "--harness-bin",
+            fake_harness,
+            "--no-preflight",
+            "--limit",
+            "1",
+            "--out",
+            str(tmp_path / "out"),
+            "--workdir-root",
+            str(tmp_path / "work"),
+        ],
+    )
+    assert result.exit_code == 2, result.output
+    assert "symlinked directory" in text(result) and "impl" in text(result)
+
+
+def test_bundle_hash_refuses_symlinked_directories(tmp_path: Path) -> None:
+    from exaforge.swarm.outdir import bundle_sha256
+
+    b = tmp_path / "b"
+    b.mkdir()
+    (b / "task.yaml").write_text("name: t\n")
+    (tmp_path / "lib").mkdir()
+    (b / "lib").symlink_to(tmp_path / "lib", target_is_directory=True)
+    with pytest.raises(ValueError, match="symlinked directory"):
+        bundle_sha256(b)

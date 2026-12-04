@@ -256,3 +256,60 @@ def test_manifest_and_summary_stay_readable_under_umask_0777(
     assert again.exit_code == 0, again.output
     for name in ("run_manifest.json", "summary.json"):
         assert stat.S_IMODE((job.out / name).stat().st_mode) == 0o600, name
+
+
+@pytest.mark.parametrize(
+    "extra, field",
+    [
+        (("--max-tokens", "1000"), "max_tokens"),
+        (("--timeout", "99"), "timeout_s"),
+        (("--env-passthrough", "NCBI_API_KEY"), "env_passthrough"),
+    ],
+    ids=["max-tokens", "timeout", "env-passthrough"],
+)
+def test_a_different_run_configuration_is_refused(
+    job, extra: tuple[str, str], field: str
+) -> None:
+    """Review follow-up: settings that change how agents run or how their
+    answers are judged were not part of the identity."""
+    assert job().exit_code == 0
+    result = job(*extra)
+    assert result.exit_code == 2, result.output
+    assert "different job" in text(result) and field in text(result)
+
+
+def test_a_different_harness_binary_is_refused(
+    job, fake_harness: str, tmp_path: Path
+) -> None:
+    other = tmp_path / "other-install" / "fake-harness"
+    other.parent.mkdir()
+    shutil.copy(fake_harness, other)
+    assert job().exit_code == 0
+    result = job("--harness-bin", str(other))  # the last --harness-bin wins
+    assert result.exit_code == 2 and "harness_binary" in text(result)
+
+
+def test_a_new_harness_version_is_refused(
+    job, fake_harness: str, tmp_path: Path
+) -> None:
+    version = tmp_path / "version.txt"
+    version.write_text("1.0")
+    launcher = tmp_path / "bin" / "versioned-harness"
+    launcher.parent.mkdir()
+    launcher.write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "fake-harness $(cat '
+        f'{version})"; exit 0; fi\nexec "{fake_harness}" "$@"\n'
+    )
+    launcher.chmod(0o755)
+    assert job("--harness-bin", str(launcher)).exit_code == 0
+    version.write_text("2.0")  # upgraded in place
+    result = job("--harness-bin", str(launcher))
+    assert result.exit_code == 2 and "harness_version" in text(result)
+    manifest = json.loads((job.out / "run_manifest.json").read_text())
+    assert manifest["harness_version"] == "fake-harness 1.0"
+
+
+def test_scheduling_settings_do_not_change_the_job(job) -> None:
+    assert job().exit_code == 0
+    again = job("-k", "2", "--max-retries", "3")
+    assert again.exit_code == 0, again.output

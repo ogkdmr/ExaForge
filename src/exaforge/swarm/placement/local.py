@@ -27,7 +27,13 @@ from exaforge.swarm.outdir import (
 )
 from exaforge.swarm.placement.base import Placement, SwarmSetupError
 from exaforge.swarm.private import private_dir, private_open
-from exaforge.swarm.runner import QUARANTINE_FILE, RESULTS_FILE, AgentRunner, read_items
+from exaforge.swarm.runner import (
+    QUARANTINE_FILE,
+    RESULTS_FILE,
+    AgentRunner,
+    RunnerConfig,
+    read_items,
+)
 from exaforge.swarm.scheduler import Scheduler, SwarmEndpoint, VLLMMetricsSource
 from exaforge.swarm.task import SwarmTask, load_bundle, resolve_bundle_path
 
@@ -119,7 +125,14 @@ def prepare_runner(job: SwarmJob) -> AgentRunner:
         metrics_interval_s=metrics.interval_s,
         max_kv_usage=metrics.max_kv_usage,
     )
-    identity = job_identity(job, task, endpoints)
+    identity = job_identity(
+        job,
+        task,
+        endpoints,
+        harness=harness,
+        harness_version=report.version,
+        config=config,
+    )
     runner = AgentRunner(
         task,
         harness,
@@ -160,11 +173,18 @@ def check_layout(job: SwarmJob, bundle_dir: Path) -> None:
 
 
 def job_identity(
-    job: SwarmJob, task: SwarmTask, endpoints: list[SwarmEndpoint]
+    job: SwarmJob,
+    task: SwarmTask,
+    endpoints: list[SwarmEndpoint],
+    *,
+    harness: HarnessAdapter,
+    harness_version: str | None,
+    config: RunnerConfig,
 ) -> dict[str, Any]:
-    """What makes a job the same job: resuming an output directory requires
-    the bundle, items file, harness and model to match.  The endpoints are
-    recorded for provenance only (they change with every allocation)."""
+    """What makes a job the same job (see
+    :data:`~exaforge.swarm.outdir.IDENTITY_FIELDS`): resuming an output
+    directory requires these to match.  The endpoints are recorded for
+    provenance only (they change with every allocation)."""
     bundle = task.bundle_dir
     used = [resolve_bundle_path(bundle, task.manifest.prompt.template)]
     if task.manifest.output.schema_file is not None:
@@ -180,7 +200,14 @@ def job_identity(
         "items": str(Path(job.items).resolve()),
         "items_sha256": file_sha256(Path(job.items)),
         "harness": job.harness,
+        "harness_binary": harness.binary,
+        "harness_version": harness_version,
         "model": sorted({ep.model for ep in endpoints}),
+        "timeout_s": config.timeout_s,
+        "max_tokens": config.max_tokens,
+        "env_passthrough": sorted(
+            set(task.manifest.agent.env_passthrough) | set(config.env_passthrough)
+        ),
         "endpoints": sorted(ep.url for ep in endpoints),
     }
 

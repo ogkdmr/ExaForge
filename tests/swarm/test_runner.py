@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -194,6 +196,26 @@ async def test_cancel_kills_every_agent(
     assert results == [] and quarantine == []  # unfinished items are redone on resume
     summary = json.loads((runner.out_dir / "summary.json").read_text())
     assert summary["interrupted"] is True
+
+
+async def test_workdirs_are_private(
+    tmp_path: Path, echo_bundle: Path, fake_harness: str
+) -> None:
+    """Workdirs hold prompts, outputs and (for Hermes) a file with the
+    agent's environment: the run's root and every attempt directory are
+    the owner's only, whatever the umask."""
+    old_umask = os.umask(0o022)
+    try:
+        runner = make_runner(
+            tmp_path, echo_bundle, OpenClaudeAdapter(fake_harness), keep_workdirs=True
+        )
+        await runner.run([echo_item("p1")])
+    finally:
+        os.umask(old_umask)
+    (result,), _ = outputs(runner)
+    workdir = Path(result["attempt_log"][0]["workdir"])
+    assert stat.S_IMODE(runner.work_root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(workdir.stat().st_mode) == 0o700
 
 
 async def test_leftovers_of_a_finished_agent_are_killed(

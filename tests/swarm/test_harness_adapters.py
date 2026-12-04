@@ -4,7 +4,9 @@ health checks.  No harness binary or network is used, except the fake."""
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -833,6 +835,17 @@ class TestHermes:
         assert seen == expected
         assert seen["ODD_VALUE"] == odd_value
         assert "dummy" not in script.read_text()
+
+    def test_env_script_is_private(self, tmp_path: Path) -> None:
+        """The script holds the agent's environment, passed-through
+        credentials included: owner only, whatever the umask."""
+        old_umask = os.umask(0o022)
+        try:
+            HermesAdapter().build_command(TASK, EP, tmp_path)
+        finally:
+            os.umask(old_umask)
+        script = tmp_path / "hermes_home" / "agent_env.sh"
+        assert stat.S_IMODE(script.stat().st_mode) == 0o600
 
     def test_env_script_keeps_the_cleanup_marker(self, tmp_path: Path) -> None:
         """The runner adds EXAFORGE_SWARM_AGENT after build_command() wrote

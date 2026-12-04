@@ -284,6 +284,10 @@ class AgentRunner:
     async def run(self, items: Iterable[dict[str, Any] | BadLine]) -> dict[str, Any]:
         """Process *items*; return (and write) the run summary."""
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        # Agents' prompts, outputs and environment files (Hermes) live under
+        # here: the owner's only, whatever the umask.
+        self.work_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.work_root.chmod(0o700)
         results_path = self.out_dir / RESULTS_FILE
         quarantine_path = self.out_dir / QUARANTINE_FILE
         for path in (results_path, quarantine_path):
@@ -446,7 +450,7 @@ class AgentRunner:
         workdir = self.work_root / key / f"attempt{attempt_no}"
         assert workdir.is_absolute(), workdir
         shutil.rmtree(workdir, ignore_errors=True)
-        workdir.mkdir(parents=True)
+        workdir.mkdir(parents=True, mode=0o700)
         self._attempts += 1
         start = time.monotonic()
         stdout = stderr = ""

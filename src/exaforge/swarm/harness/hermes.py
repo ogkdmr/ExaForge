@@ -54,6 +54,7 @@ What the mock showed, and why the settings are what they are:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import sqlite3
@@ -136,6 +137,15 @@ _SWARM_SETTINGS: dict[str, Any] = {
 def hermes_toolsets(tools: Sequence[str]) -> list[str]:
     """``agent.tools`` as Hermes toolsets, de-duplicated, order kept."""
     return list(dict.fromkeys(TOOLSETS.get(t, t) for t in tools))
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write *text* to *path*, readable by the owner only (mode 0600,
+    whatever the umask, also when the file already exists)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        os.fchmod(fh.fileno(), 0o600)
+        fh.write(text)
 
 
 def restore_env_script(env: dict[str, str]) -> str:
@@ -264,7 +274,7 @@ class HermesAdapter(HarnessAdapter):
         env = self.base_env(task, endpoint, workdir)
         env["HERMES_HOME"] = str(hermes_home)
         env_script = hermes_home / ENV_SCRIPT
-        env_script.write_text(restore_env_script(env), encoding="utf-8")
+        write_private(env_script, restore_env_script(env))  # holds credentials
         env[KEY_ENV] = self.api_key  # in the environment only, not in a file
         (hermes_home / "config.yaml").write_text(
             yaml.safe_dump(self.render_config(endpoint, toolsets, env_script)),

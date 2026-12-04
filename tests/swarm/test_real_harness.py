@@ -385,3 +385,24 @@ def test_hermes_prints_only_the_answer(tmp_path: Path, hostile_env: DenyProxy) -
     assert result.exit_code == 0, result.output
     (record,) = read_jsonl(tmp_path / "out" / "results.jsonl")
     assert json.loads(record["result"])["id"] == "probe-1"  # nothing but the JSON
+
+
+def test_hermes_is_told_its_tool_names(tmp_path: Path, hostile_env: DenyProxy) -> None:
+    """The toy asks for "your Bash tool"; Hermes calls it `terminal`. (An Ergo
+    model once spent its last turn deliberating which tool was meant.) The
+    system prompt Hermes sends must say what the bundle's names are here."""
+    binary = find_binary("hermes")
+    if binary is None:
+        pytest.skip("hermes is not installed")
+    bundle = tmp_path / "toy"
+    shutil.copytree(TOY, bundle)
+    with MockEndpoint() as mock:
+        result = swarm_run(
+            tmp_path, bundle, TOY / "items.jsonl", "hermes", binary, mock.port
+        )
+        requests = mock.requests
+    assert result.exit_code == 0, result.output
+    calls = [r for r in requests if r["method"] == "POST" and r["body"].get("messages")]
+    system = calls[0]["body"]["messages"][0]
+    assert system["role"] == "system"
+    assert "Bash is your `terminal` tool" in str(system["content"])

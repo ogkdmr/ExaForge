@@ -37,9 +37,12 @@ What the mock showed, and why the settings are what they are:
   so it must stay under Linux's 128 KiB per-argument limit, and other
   users on the node can read it with ``ps``.
 * ``--yolo`` runs every command without approval (no person is there).
-  Tools are chosen as toolsets (:data:`TOOLSETS` maps Claude-style names);
-  an empty ``--toolsets`` would mean Hermes's full default set (17 tools),
-  so an agent without tools is refused.
+  Tools are chosen as toolsets (:data:`TOOLSETS` maps Claude-style names),
+  and the system prompt (``agent.environment_hint``) tells the model what
+  the task's Claude-style names are called here ("Bash is your `terminal`
+  tool"): an Ergo model once spent its last turn deliberating that.  An
+  empty ``--toolsets`` would mean Hermes's full default set (17 tools), so
+  an agent without tools is refused.
 * Without an explicit ``model.context_length`` Hermes looks the model up
   on openrouter.ai, so it is always set: the endpoint's ``max_model_len``
   from preflight, else the ``context_length`` option, else
@@ -156,6 +159,33 @@ _SWARM_SETTINGS: dict[str, Any] = {
 }
 
 
+#: What Hermes calls the tools behind the Claude-style names it maps.
+HERMES_TOOL_NAMES = {
+    "Bash": "terminal",
+    "Read": "read_file",
+    "Write": "write_file",
+    "Edit": "patch",
+    "Grep": "search_files",
+    "Glob": "search_files",
+    "LS": "search_files",
+    "WebSearch": "web_search",
+    "WebFetch": "web_extract",
+}
+
+
+def tool_names_hint(tools: Sequence[str]) -> str | None:
+    """A note for Hermes's system prompt on what the task's Claude-style tool
+    names ("Use your Bash tool") are called here; ``None`` if it uses none."""
+    named = [t for t in dict.fromkeys(tools) if t in HERMES_TOOL_NAMES]
+    if not named:
+        return None
+    pairs = "; ".join(f"{t} is your `{HERMES_TOOL_NAMES[t]}` tool" for t in named)
+    return (
+        "The task may name tools the way other coding agents call them. "
+        f"In this environment, {pairs}."
+    )
+
+
 def hermes_toolsets(tools: Sequence[str]) -> list[str]:
     """``agent.tools`` as Hermes toolsets, de-duplicated, order kept."""
     return list(dict.fromkeys(TOOLSETS.get(t, t) for t in tools))
@@ -252,9 +282,14 @@ class HermesAdapter(HarnessAdapter):
         return {**{k: closed for k in proxies}, "NO_PROXY": "", "no_proxy": ""}
 
     def render_config(
-        self, endpoint: EndpointRef, toolsets: Sequence[str], env_script: Path
+        self,
+        endpoint: EndpointRef,
+        toolsets: Sequence[str],
+        env_script: Path,
+        tools: Sequence[str] = (),
     ) -> dict[str, Any]:
-        """The per-agent ``config.yaml`` (as a dict)."""
+        """The per-agent ``config.yaml`` (as a dict); *tools* are the task's
+        tool names, for the system-prompt hint on what they are called."""
         model: dict[str, Any] = {
             "provider": PROVIDER_ID,
             "default": endpoint.model,
@@ -264,7 +299,7 @@ class HermesAdapter(HarnessAdapter):
         }
         if self.max_output_tokens is not None:
             model["max_tokens"] = self.max_output_tokens
-        return {
+        config: dict[str, Any] = {
             "model": model,
             "providers": {
                 PROVIDER_ID: {
@@ -279,6 +314,10 @@ class HermesAdapter(HarnessAdapter):
             "terminal": {"shell_init_files": [str(env_script)]},
             **_SWARM_SETTINGS,
         }
+        hint = tool_names_hint(tools)
+        if hint:  # Hermes's embedder note, in its cache-stable system prompt
+            config["agent"] = {"environment_hint": hint}
+        return config
 
     def build_command(
         self, task: AgentTask, endpoint: EndpointRef, workdir: Path
@@ -306,7 +345,9 @@ class HermesAdapter(HarnessAdapter):
         write_private(env_script, restore_env_script(env))  # holds credentials
         env[KEY_ENV] = self.api_key  # in the environment only, not in a file
         (hermes_home / "config.yaml").write_text(
-            yaml.safe_dump(self.render_config(endpoint, toolsets, env_script)),
+            yaml.safe_dump(
+                self.render_config(endpoint, toolsets, env_script, task.tools)
+            ),
             encoding="utf-8",
         )
         if self.version:

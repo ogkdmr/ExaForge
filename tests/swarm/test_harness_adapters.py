@@ -784,6 +784,19 @@ class TestHermes:
             "tirith_enabled": False,
         }
 
+    def test_model_is_told_its_tool_names(self, tmp_path: Path) -> None:
+        """Bundles name tools as other harnesses do ("Use your Bash tool");
+        Hermes's system prompt says what those are called here."""
+        HermesAdapter().build_command(TASK, EP, tmp_path / "a")  # Bash, Read
+        config = yaml.safe_load((tmp_path / "a/hermes_home/config.yaml").read_text())
+        hint = config["agent"]["environment_hint"]
+        assert "Bash is your `terminal` tool" in hint
+        assert "Read is your `read_file` tool" in hint and "WebFetch" not in hint
+        native = AgentTask("i", "p", ("terminal",))  # Hermes's own names: no hint
+        HermesAdapter().build_command(native, EP, tmp_path / "b")
+        config = yaml.safe_load((tmp_path / "b/hermes_home/config.yaml").read_text())
+        assert "agent" not in config
+
     def test_context_and_output_limits(self, tmp_path: Path) -> None:
         ep = EndpointRef(EP.url, "ergo", max_model_len=65536)
         HermesAdapter().build_command(TASK, ep, tmp_path / "a")
